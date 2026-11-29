@@ -1,0 +1,80 @@
+/*
+ * Wild Cards of Azeroth: card-based leveling.
+ *
+ * Every level up deals ability cards (any class's abilities, favouring your
+ * own class); every few levels an extra offer deals stat cards. Picks are
+ * permanent and saved with the character. The Wild Cards addon draws the
+ * offers; the server and addon talk in `WC~...` system messages and `.wc ...`
+ * chat commands.
+ *
+ * This header is the module's whole surface: the core calls these hooks and
+ * nothing else, so upstream merges stay small.
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the Free
+ * Software Foundation; either version 2 of the License, or (at your option)
+ * any later version.
+ */
+
+#ifndef MANGOS_WILDCARDS_H
+#define MANGOS_WILDCARDS_H
+
+#include "Common.h"
+#include <string>
+
+class Player;
+class Unit;
+
+namespace WildCards
+{
+    struct PlayerCards;
+
+    // ---- Startup ----------------------------------------------------------
+    void LoadFromDB();                                  // card pool and settings; also `.wc reload`
+
+    // ---- Player lifecycle (called by the core) ----------------------------
+    void OnLogin(Player* player);                       // in the world, packets sent
+    void OnLevelChanged(Player* player, uint32 oldLevel);
+    void OnSave(Player* player);                        // inside Player::SaveToDB's transaction
+    void OnUpdate(Player* player, uint32 diff);
+    void OnDestroy(Player* player);                     // ~Player
+    void DeleteCharacter(uint32 lowGuid);               // Player::DeleteFromDB
+    void OnXpAtLevelCap(Player* player, uint32 xp);     // XP earned at the level cap
+
+    // ---- Stat card effects the core asks about ----------------------------
+    bool  HasAllPowers(Unit const* unit);               // gains rage, mana and energy whatever its class
+    bool  FriendlyFactions();                           // both factions' cities, guards and flight masters serve everyone
+    float XpMultiplier(Player const* player);           // Experience Gain cards
+    float GoldMultiplier(Player const* player);         // Gold Find cards
+    float LifestealFraction(Player const* player);      // Lifesteal cards (0..1)
+
+    // ---- Player actions (`.wc` commands) ------------------------------------
+    void Sync(Player* player);                          // resend everything to the addon
+    void Open(Player* player);                          // show the waiting offer, dealing one if needed
+    bool Pick(Player* player, uint32 index, std::string& error);
+    bool Reroll(Player* player, std::string& error);
+    bool Banish(Player* player, uint32 index, std::string& error);
+    bool Skip(Player* player, std::string& error);
+
+    // ---- Host / GM tools -------------------------------------------------
+    uint32 SpellForCardName(std::string const& name);   // first rank of the card with that name (0: none)
+    bool GiveAbility(Player* target, uint32 cardOrSpellId, std::string& result);
+    bool TakeAbility(Player* target, uint32 cardOrSpellId, std::string& result);
+    bool AddPick(Player* target, bool stat, uint32 count, std::string& result);
+    bool AddStat(Player* target, uint32 statId, float value, std::string& result);
+    bool ResetCards(Player* target, std::string& result);
+    std::string Describe(Player* target);               // one-line summary for `.wc info`
+    std::string ListStats();                            // stat ids and names for `.wc stat`
+
+    // ---- The host's GM tools -----------------------------------------------
+    // The host's account has GM level 6, co-hosts 3-5 (the lobby agent sets 4).
+    char const* RoleOf(Player const* player);           // "Host", "Co-host" or nullptr
+    void OnGmCommand(Player* actor, std::string const& command, Player* selected);  // log what touches other players
+    void SendGmLog(Player* player);
+    void SendStaff(Player* only);                       // [Host]/[Co-host] tags; nullptr: to everyone online
+    void SendPlayers(Player* player);                   // online players, for the GM menu's pickers
+    bool SetSetting(std::string const& key, std::string const& value, std::string& result);  // host's world settings
+    void SendSettings(Player* player);
+}
+
+#endif

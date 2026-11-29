@@ -43,6 +43,7 @@
 #include "PlayerBotMgr.h"
 #include "MapManager.h"
 #include "AccountMgr.h"
+#include "WildCards.h"
 
 class LoginQueryHolder : public SqlQueryHolder
 {
@@ -610,6 +611,10 @@ void WorldSession::HandlePlayerLogin(LoginQueryHolder *holder)
     pCurrChar->SendInitialPacketsAfterAddToMap();
     if (alreadyOnline)
         pCurrChar->SendInitWorldStates(pCurrChar->GetCachedZoneId());
+
+    // Wild Cards: load this character's cards, apply its stat cards, deal any
+    // waiting pick.
+    WildCards::OnLogin(pCurrChar);
 
     static SqlStatementID updChars;
     static SqlStatementID updAccount;

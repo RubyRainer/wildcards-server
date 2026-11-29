@@ -59,6 +59,7 @@
 #include "MovementPacketSender.h"
 #include "Errors.h"
 #include "Utilities/Random.h"
+#include "WildCards.h"
 
 #include <limits>
 
@@ -733,7 +734,7 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
             // Rage on outgoing parry/dodge
             if (cleanDamage->hitOutCome == MELEE_HIT_PARRY || cleanDamage->hitOutCome == MELEE_HIT_DODGE)
             {
-                if (cleanDamage->damage && damagetype == DIRECT_DAMAGE && this != pVictim && IsPlayer() && (GetPowerType() == POWER_RAGE))
+                if (cleanDamage->damage && damagetype == DIRECT_DAMAGE && this != pVictim && IsPlayer() && (GetPowerType() == POWER_RAGE || WildCards::HasAllPowers(this)))
                     ((Player*)this)->RewardRage(cleanDamage->damage*0.75, true);
             }
 
@@ -804,7 +805,8 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
     }
 
     // Rage from Damage made (only from direct weapon damage)
-    if (damage && damagetype == DIRECT_DAMAGE && this != pVictim && IsPlayer() && (GetPowerType() == POWER_RAGE))
+    // Wild Cards: every player has a rage pool, whatever their class.
+    if (damage && damagetype == DIRECT_DAMAGE && this != pVictim && IsPlayer() && (GetPowerType() == POWER_RAGE || WildCards::HasAllPowers(this)))
         ((Player*)this)->RewardRage(damage, true);
 
     if (Creature* creaVictim = pVictim->ToCreature())
@@ -829,6 +831,12 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
             }
         }
     }
+
+    // Wild Cards: Lifesteal stat cards heal the attacker for part of the damage dealt.
+    if (IsPlayer() && pVictim != this && damage && damagetype != SELF_DAMAGE && IsAlive())
+        if (float lifesteal = WildCards::LifestealFraction(ToPlayer()))
+            if (uint32 heal = uint32(std::min(damage, health) * lifesteal))
+                ModifyHealth(int32(heal));
 
     if (health <= damage && pVictim->GetInvincibilityHpThreshold() == 0)
     {
@@ -879,7 +887,7 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
         else                                                // victim is a player
         {
             // Rage from damage received
-            if (this != pVictim && pVictim->GetPowerType() == POWER_RAGE)
+            if (this != pVictim && (pVictim->GetPowerType() == POWER_RAGE || WildCards::HasAllPowers(pVictim)))
             {
                 ((Player*)pVictim)->RewardRage(damage, false);
             }
@@ -6338,6 +6346,12 @@ float Unit::GetRegenMPPerSpirit() const
             break;
         case CLASS_WARLOCK:
             addvalue = (Spirit / 5 + 15);
+            break;
+        case CLASS_WARRIOR:
+        case CLASS_ROGUE:
+            // Wild Cards: warriors and rogues have mana too (paladin rate).
+            if (WildCards::HasAllPowers(this))
+                addvalue = (Spirit / 5 + 15);
             break;
     }
 

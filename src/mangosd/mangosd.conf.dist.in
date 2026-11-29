@@ -3334,3 +3334,58 @@ DynamicRespawn.AffectLevelBelow = 0
 DynamicRespawn.PlayersThreshold = 0
 DynamicRespawn.PlayersMaxLevelDiff = 0
 
+
+###################################################################################################################
+# WILD CARDS OF AZEROTH
+#
+#    WildCards.Enable
+#        Card-based leveling: every level up deals ability cards, every few levels an extra offer deals
+#        stat cards, and every class gets rage, mana and energy.
+#        Default:     1 (on)
+#
+#    WildCards.FriendlyFactions
+#        Both factions' cities, guards, vendors and flight masters treat everyone as a friend, so
+#        Horde can walk into Stormwind and Alliance into Orgrimmar. Quest targets stay enemies.
+#        Default:     1 (on)
+#
+#    WildCards.CardsPerOffer
+#        Cards dealt per offer (3 to 6). The host can change it in the lobby settings.
+#        Default:     4
+#
+#    WildCards.StatInterval
+#        An extra stat card offer every this many levels.
+#        Default:     5
+#
+#    WildCards.OwnClassWeight
+#        How much more often your own class's abilities are dealt than other classes' (1 = no bias).
+#        Default:     3.0
+#
+#    WildCards.RankUpWeight
+#        How often an ability you know comes back as a rank-up card, compared to a new ability.
+#        Default:     2.0
+#
+#    WildCards.RerollsAtStart, WildCards.RerollEvery
+#        Rerolls a new character starts with, and one more every this many levels.
+#        Default:     2, 5
+#
+#    WildCards.BanishesAtStart, WildCards.BanishEvery
+#        Banishes a new character starts with, and one more every this many levels.
+#        Default:     1, 10
+#
+#    WildCards.CurseChance
+#        Percent chance that a stat card is cursed: a bigger upside paid for with another stat.
+#        Default:     10
+#
+###################################################################################################################
+
+WildCards.Enable = 1
+WildCards.FriendlyFactions = 1
+WildCards.CardsPerOffer = 4
+WildCards.StatInterval = 5
+WildCards.OwnClassWeight = 3.0
+WildCards.RankUpWeight = 2.0
+WildCards.RerollsAtStart = 2
+WildCards.RerollEvery = 5
+WildCards.BanishesAtStart = 1
+WildCards.BanishEvery = 10
+WildCards.CurseChance = 10

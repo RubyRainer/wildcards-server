@@ -239,6 +239,8 @@ set (game_SRCS
     Threat/ThreatManager.cpp
     Transports/Transport.cpp
     Transports/TransportMgr.cpp
+    WildCards/WildCards.cpp
+    WildCards/WildCardsCommands.cpp
     vmap/BIH.cpp
     vmap/DynamicTree.cpp
     vmap/GameObjectModel.cpp
@@ -497,6 +499,7 @@ set (game_SRCS
     Threat/ThreatManager.h
     Transports/Transport.h
     Transports/TransportMgr.h
+    WildCards/WildCards.h
     vmap/BIH.h
     vmap/BIHWrap.h
     vmap/DynamicTree.h
@@ -570,6 +573,7 @@ include_directories(
   ${CMAKE_CURRENT_SOURCE_DIR}/Threat
   ${CMAKE_CURRENT_SOURCE_DIR}/Transports
   ${CMAKE_CURRENT_SOURCE_DIR}/vmap
+  ${CMAKE_CURRENT_SOURCE_DIR}/WildCards
   ${CMAKE_SOURCE_DIR}/src/scripts
   ${CMAKE_SOURCE_DIR}/src/scripts/PrecompiledHeaders
   ${CMAKE_SOURCE_DIR}/dep/recastnavigation/Detour

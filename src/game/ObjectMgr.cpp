@@ -54,6 +54,7 @@
 #include "Conditions.h"
 #include "RealmZone.h"
 #include "Utilities/Random.h"
+#include "WildCards.h"
 
 #include <limits>
 
@@ -7358,7 +7359,12 @@ uint32 ObjectMgr::GetNearestTaxiNode(float x, float y, float z, uint32 mapid, Te
     for (uint32 i = 1; i < GetMaxTaxiNodeId(); ++i)
     {
         TaxiNodesEntry const* node = GetTaxiNodeEntry(i);
-        if (!node || node->map_id != mapid || !node->MountCreatureID[team == ALLIANCE ? 1 : 0])
+        if (!node || node->map_id != mapid)
+            continue;
+        // Wild Cards: with friendly factions every flight master serves
+        // everyone, so the other side's nodes count too.
+        if (!node->MountCreatureID[team == ALLIANCE ? 1 : 0] &&
+            !(WildCards::FriendlyFactions() && node->MountCreatureID[team == ALLIANCE ? 0 : 1]))
             continue;
 
         uint8  field   = (uint8)((i - 1) / 32);
@@ -7415,6 +7421,10 @@ void ObjectMgr::GetTaxiPath(uint32 source, uint32 destination, uint32& path, uin
 uint32 ObjectMgr::GetTaxiMountDisplayId(uint32 id, Team team, bool allowed_alt_team /* = false */)
 {
     uint32 creatureId = 0;
+
+    // Wild Cards: fly the other side's mount from the other side's nodes.
+    if (WildCards::FriendlyFactions())
+        allowed_alt_team = true;
 
     // select mount creature id
     TaxiNodesEntry const* node = GetTaxiNodeEntry(id);

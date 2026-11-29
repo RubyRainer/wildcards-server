@@ -65,6 +65,7 @@ class ZoneScript;
 class PlayerAI;
 class PlayerBroadcaster;
 class BattleGround;
+namespace WildCards { struct PlayerCards; }
 
 #define PLAYER_MAX_SKILLS           127
 #define PLAYER_EXPLORED_ZONES_SIZE  64
@@ -754,6 +755,13 @@ class Player final: public Unit
     public:
         explicit Player (WorldSession* session);
         ~Player() override;
+
+        // Wild Cards of Azeroth: this character's cards (owned by WildCards.cpp).
+        WildCards::PlayerCards* GetWildCards() const { return m_wildCards; }
+        void SetWildCards(WildCards::PlayerCards* cards) { m_wildCards = cards; }
+    private:
+        WildCards::PlayerCards* m_wildCards = nullptr;
+    public:
 
         void CleanupsBeforeDelete() override;
 

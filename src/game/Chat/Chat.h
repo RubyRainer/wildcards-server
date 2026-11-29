@@ -1042,6 +1042,10 @@ class ChatHandler
         bool HandleStableCommand(char* args);
         bool HandleQuitCommand(char* args);
 
+        //! Wild Cards of Azeroth (WildCards/WildCardsCommands.cpp)
+        bool HandleWildCardsCommand(char* args);
+        void SendWildCardsCommandList();
+
         //! Development Commands
         bool HandleSaveAllCommand(char* args);
         bool HandleDebugMoveCommand(char* args);

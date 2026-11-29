@@ -24,6 +24,7 @@
 #include <sstream>
 
 #include "Player.h"
+#include "WildCards.h"
 #include "Bag.h"
 #include "Language.h"
 #include "Database/DatabaseEnv.h"
@@ -287,6 +288,7 @@ Player::Player(WorldSession* session) : Unit(),
 
 Player::~Player()
 {
+    WildCards::OnDestroy(this);
     DeletePacketBroadcaster();
 
     RemoveAI();
@@ -1115,6 +1117,7 @@ void Player::Update(uint32 update_diff, uint32 p_time)
         return;
 
     UpdateMirrorTimers(update_diff);
+    WildCards::OnUpdate(this, update_diff);
 
     //used to implement delayed far teleports
     SetCanDelayTeleport(true);
@@ -3022,6 +3025,9 @@ void Player::GiveXP(uint32 xp, Unit const* victim)
     if (GetPersonalXpRate() >= 0.0f)
         xp *= GetPersonalXpRate();
 
+    // Wild Cards: Experience Gain stat cards.
+    xp = uint32(xp * WildCards::XpMultiplier(this));
+
     if (xp < 1)
         return;
 
@@ -3032,7 +3038,11 @@ void Player::GiveXP(uint32 xp, Unit const* victim)
 
     // XP to money conversion processed in Player::RewardQuest
     if (level >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
+    {
+        // Wild Cards: past the level cap, every full XP bar is a bonus pick.
+        WildCards::OnXpAtLevelCap(this, xp);
         return;
+    }
 
     if (level >= TRIAL_MAX_LEVEL && GetSession()->HasTrialRestrictions())
         return;
@@ -3066,6 +3076,8 @@ void Player::GiveLevel(uint32 level)
 {
     if (level == GetLevel())
         return;
+
+    uint32 const wildCardsOldLevel = GetLevel();
 
     uint32 numInstanceMembers = 0;
     uint32 numGroupMembers = 0;
@@ -3216,6 +3228,9 @@ void Player::GiveLevel(uint32 level)
     // update level to hunter/summon pet
     if (Pet* pet = GetPet())
         pet->SynchronizeLevelWithOwner();
+
+    // Wild Cards: every level is an ability pick, every few a stat pick.
+    WildCards::OnLevelChanged(this, wildCardsOldLevel);
 }
 
 void Player::UpdateFreeTalentPoints(bool resetIfNeed)
@@ -4486,6 +4501,7 @@ void Player::DeleteFromDB(ObjectGuid playerGuid, uint32 accountId, bool updateRe
             CharacterDatabase.PExecute("DELETE FROM `character_pet` WHERE `owner_guid` = '%u'", lowGuid);
             CharacterDatabase.PExecute("DELETE FROM `guild_eventlog` WHERE `player_guid1` = '%u' OR `player_guid2` = '%u'", lowGuid, lowGuid);
             sTicketMgr->RemovePlayerReferences(playerGuid);
+            WildCards::DeleteCharacter(lowGuid);
             CharacterDatabase.CommitTransaction();
             break;
         }
@@ -16560,6 +16576,7 @@ void Player::SaveToDB(bool online, bool force)
     // Systeme de phasing
     sObjectMgr.SetPlayerWorldMask(GetGUIDLow(), GetWorldMask());
     GetSession()->SaveTutorialsData();                      // changed only while character in game
+    WildCards::OnSave(this);
 
     CharacterDatabase.CommitTransaction();
 
@@ -21856,6 +21873,9 @@ void Player::LootMoney(int32 money, Loot* loot)
     if (HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_PARTIAL_PLAY_TIME))
         money /= 2;
 #endif
+
+    // Wild Cards: Gold Find stat cards.
+    money = int32(money * WildCards::GoldMultiplier(this));
 
     if (!money)
         return;

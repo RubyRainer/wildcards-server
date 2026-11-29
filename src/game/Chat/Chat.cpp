@@ -38,6 +38,7 @@
 #include "SpellMgr.h"
 #include "PoolManager.h"
 #include "GameEventMgr.h"
+#include "WildCards.h"
 
 // Supported shift-links (client generated and server side)
 // |color|Harea:area_id|h[name]|h|r
@@ -1196,6 +1197,7 @@ ChatCommand * ChatHandler::getCommandTable()
         { "replenish",      SEC_GAMEMASTER,     false, &ChatHandler::HandleReplenishCommand,           "", nullptr              },
         { "event",          SEC_GAMEMASTER,     false, nullptr,                                        "", eventCommandTable    },
         { "gm",             SEC_PLAYER,         true, nullptr,                                         "", gmCommandTable       },
+        { "wc",             SEC_PLAYER,         false, &ChatHandler::HandleWildCardsCommand,           "Wild Cards: card picks (host tools need GM)", nullptr },
         { "honor",          SEC_GAMEMASTER,     false, nullptr,                                        "", honorCommandTable    },
         { "go",             SEC_TICKETMASTER,   false, nullptr,                                        "", goCommandTable       },
         { "gobject",        SEC_TICKETMASTER,   false, nullptr,                                        "", gobjectCommandTable  },
@@ -1918,6 +1920,8 @@ void ChatHandler::ExecuteCommand(char const* text)
                         "Command: %s [Player: %s (Group Leader \"%s\", Account: %u) X: %f Y: %f Z: %f Map: %u Selected: %s]",
                         realCommandFull.c_str(), p->GetName(), p->GetGroup() ? p->GetGroup()->GetLeaderGuid().GetString().c_str() : "NULL",
                         GetAccountId(), p->GetPositionX(), p->GetPositionY(), p->GetPositionZ(), p->GetMapId(), sel_guid.GetString().c_str());
+                    // Wild Cards: GM commands that touch another player go in the lobby's GM log.
+                    WildCards::OnGmCommand(p, realCommandFull, GetSelectedPlayer());
                 }
                 else                                        // 0 account -> console
                 {
