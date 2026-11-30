@@ -3235,6 +3235,12 @@ void Player::GiveLevel(uint32 level)
 
 void Player::UpdateFreeTalentPoints(bool resetIfNeed)
 {
+    // Wild Cards: talents come from talent cards, never from points.
+    if (WildCards::TalentPointsOff())
+    {
+        SetFreeTalentPoints(0);
+        return;
+    }
     uint32 level = GetLevel();
     // talents base at level diff (talents = level - 9 but some can be used already)
     if (level < 10)
@@ -22282,6 +22288,14 @@ void Player::AddCooldown(SpellEntry const* spellEntry, ItemPrototype const* item
         ApplySpellMod(spellEntry->Id, SPELLMOD_COOLDOWN, recTime);
     else if (spellCategory && categoryRecTime)
         ApplySpellMod(spellEntry->Id, SPELLMOD_COOLDOWN, categoryRecTime);
+
+    // Wild Cards: Cooldown Reduction cards (not item cooldowns).
+    if (!itemId && !forcedDuration)
+        if (float reduction = WildCards::CooldownReduction(this))
+        {
+            recTime = decltype(recTime)(recTime * (1.0f - reduction));
+            categoryRecTime = decltype(categoryRecTime)(categoryRecTime * (1.0f - reduction));
+        }
 
     if (recTime || categoryRecTime || wasPermanent)
     {

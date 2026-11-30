@@ -5978,6 +5978,7 @@ void Unit::SetInCombatState(uint32 combatTimer, Unit* pEnemy)
     if (creatureNotInCombat)
     {
         auto pCreature = ToCreature();
+        WildCards::OnCreatureCombat(pCreature);
         pCreature->SetCombatStartPosition(GetPositionX(), GetPositionY(), GetPositionZ());
         OnEnterCombat(pEnemy, true);
 

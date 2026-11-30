@@ -20,6 +20,7 @@
  */
 
 #include "Creature.h"
+#include "WildCards.h"
 #include "Database/DatabaseEnv.h"
 #include "WorldPacket.h"
 #include "World.h"
@@ -1851,6 +1852,8 @@ void Creature::InitStatsForLevel(float percentHealth, float percentMana)
     SetCreateStat(STAT_STAMINA, pCLS->stamina);
     SetCreateStat(STAT_INTELLECT, pCLS->intellect);
     SetCreateStat(STAT_SPIRIT, pCLS->spirit);
+
+    WildCards::OnCreatureCreated(this);
 }
 
 float Creature::_GetHealthMod(int32 rank)

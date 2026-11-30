@@ -24,6 +24,7 @@
 
 class Player;
 class Unit;
+class Creature;
 
 namespace WildCards
 {
@@ -47,6 +48,12 @@ namespace WildCards
     float XpMultiplier(Player const* player);           // Experience Gain cards
     float GoldMultiplier(Player const* player);         // Gold Find cards
     float LifestealFraction(Player const* player);      // Lifesteal cards (0..1)
+    float CooldownReduction(Player const* player);      // Cooldown Reduction cards (0..0.5)
+    bool  TalentPointsOff();                            // talents come from cards: no talent points
+
+    // ---- Dungeon scaling (host option) --------------------------------------
+    void OnCreatureCreated(Creature* creature);         // end of Creature::SelectLevel
+    void OnCreatureCombat(Creature* creature);          // a creature starts a fight
 
     // ---- Player actions (`.wc` commands) ------------------------------------
     void Sync(Player* player);                          // resend everything to the addon
@@ -55,12 +62,17 @@ namespace WildCards
     bool Reroll(Player* player, std::string& error);
     bool Banish(Player* player, uint32 index, std::string& error);
     bool Skip(Player* player, std::string& error);
+    void SendBook(Player* player);                      // every card, for the card book
+    bool ShowReader(Player* player, std::string& error);                // at a Card Reader: the price to unlearn
+    bool Unlearn(Player* player, uint32 cardId, std::string& error);    // at a Card Reader: unlearn a card for gold
+    bool Revive(Player* player, std::string const& name, std::string& error);  // friend revive
 
     // ---- Host / GM tools -------------------------------------------------
     uint32 SpellForCardName(std::string const& name);   // first rank of the card with that name (0: none)
     bool GiveAbility(Player* target, uint32 cardOrSpellId, std::string& result);
     bool TakeAbility(Player* target, uint32 cardOrSpellId, std::string& result);
     bool AddPick(Player* target, bool stat, uint32 count, std::string& result);
+    bool AddKindPick(Player* target, std::string const& kind, uint32 count, std::string& result);  // ability|stat|talent|ultimate
     bool AddStat(Player* target, uint32 statId, float value, std::string& result);
     bool ResetCards(Player* target, std::string& result);
     std::string Describe(Player* target);               // one-line summary for `.wc info`

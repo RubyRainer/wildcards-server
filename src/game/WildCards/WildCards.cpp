@@ -12,6 +12,7 @@
  *   WC~stats~begin / WC~stat~<statId>~<total>~<cards>~<name> / WC~stats~end
  *   WC~pw~<mana>~<maxMana>~<rage>~<maxRage>~<energy>~<maxEnergy>     (rage is x10)
  *   WC~picked~<text>            toast after a pick
+ *   WC~learn~<spellId>~<name>   a card taught a brand-new active spell: the addon puts it on the bar
  *   WC~err~<text>
  * Addon -> server: `.wc sync|open|pick <n>|reroll|banish <n>|skip`.
  */
@@ -28,6 +29,10 @@
 #include "Utilities/Random.h"
 #include "Config/Config.h"
 #include "ObjectAccessor.h"
+#include "Creature.h"
+#include "Corpse.h"
+#include "Map.h"
+#include "DBCStores.h"
 
 #include <algorithm>
 #include <cmath>
@@ -50,10 +55,32 @@ namespace WildCards
 
 enum OfferKind : uint8
 {
-    OFFER_NONE    = 0,
-    OFFER_ABILITY = 1,
-    OFFER_STAT    = 2,
+    OFFER_NONE     = 0,
+    OFFER_ABILITY  = 1,
+    OFFER_STAT     = 2,
+    OFFER_TALENT   = 3,     // talents from every class's trees (levels 10 and up)
+    OFFER_ULTIMATE = 4,     // the strongest abilities and talents (levels 20, 40, 60); options are ability or talent cards
 };
+
+// Talent cards get card ids past the pool's: TALENT_CARD_BASE + Talent.dbc id.
+static uint32 const TALENT_CARD_BASE = 100000;
+static uint8 const KIND_TALENT = 10;
+
+// Server-side passive spells (migration 20261130100000) the stat cards and
+// school sets cast on the player with their totals as the aura amounts.
+enum WildCardsSpells : uint32
+{
+    SPELL_DODGE        = 60101,
+    SPELL_HIT          = 60102,    // melee/ranged and spell hit
+    SPELL_SPELL_CRIT   = 60103,
+    SPELL_SPELL_DAMAGE = 60104,
+    SPELL_HEALING      = 60105,
+    SPELL_HASTE        = 60106,    // melee, ranged and casting speed
+    SPELL_SPEED        = 60107,
+    SPELL_SET_BASE     = 60110,    // + school: damage done in that school
+};
+
+static uint32 const CARD_READER_ENTRY = 990001;
 
 enum Rarity : uint8
 {
@@ -78,6 +105,8 @@ struct AbilityTemplate
     uint32 minLevel   = 1;
     float  weight     = 100.0f;
     bool   classOnly  = false;
+    bool   talent     = false;  // a talent card: its ranks are in sTalentRanks
+    uint8  row        = 0;      // talent: its tier in the tree
 };
 
 enum StatEffect : uint8
@@ -88,6 +117,8 @@ enum StatEffect : uint8
     EFFECT_XP,              // asked for by Player::GiveXP
     EFFECT_GOLD,            // asked for when looting money
     EFFECT_LIFESTEAL,       // asked for by Unit::DealDamage
+    EFFECT_AURA,            // a server-side passive spell cast with the total as its amount
+    EFFECT_COOLDOWN,        // asked for by Player::AddCooldown
 };
 
 struct StatTemplate
@@ -101,6 +132,8 @@ struct StatTemplate
     float       minTotal;
     float       maxTotal;
     bool        curse;      // may show up as a cursed card's downside
+    uint32      spell;      // EFFECT_AURA: the passive spell
+    uint8       effects;    // EFFECT_AURA: how many of its effects take the amount
 };
 
 static StatTemplate const StatList[] =
@@ -121,6 +154,14 @@ static StatTemplate const StatList[] =
     { 40, "Experience Gain",  EFFECT_XP,           { UNIT_MOD_END },            0, 2.0f,    0.0f, 200.0f, false },
     { 41, "Gold Find",        EFFECT_GOLD,         { UNIT_MOD_END },            0, 3.0f,    0.0f, 300.0f, false },
     { 42, "Lifesteal",        EFFECT_LIFESTEAL,    { UNIT_MOD_END },            0, 0.25f,   0.0f,  20.0f, false },
+    { 13, "Dodge",            EFFECT_AURA,         { UNIT_MOD_END },            0, 0.25f, -10.0f,  30.0f, true,  SPELL_DODGE, 1 },
+    { 22, "Spell Critical",   EFFECT_AURA,         { UNIT_MOD_END },            0, 0.25f, -10.0f,  40.0f, true,  SPELL_SPELL_CRIT, 1 },
+    { 23, "Hit Chance",       EFFECT_AURA,         { UNIT_MOD_END },            0, 0.2f,  -10.0f,  15.0f, true,  SPELL_HIT, 2 },
+    { 24, "Spell Damage",     EFFECT_AURA,         { UNIT_MOD_END },            0, 1.0f,  -50.0f, 300.0f, true,  SPELL_SPELL_DAMAGE, 1 },
+    { 25, "Healing",          EFFECT_AURA,         { UNIT_MOD_END },            0, 1.0f,  -50.0f, 300.0f, true,  SPELL_HEALING, 1 },
+    { 26, "Haste",            EFFECT_AURA,         { UNIT_MOD_END },            0, 0.5f,  -30.0f,  60.0f, true,  SPELL_HASTE, 3 },
+    { 27, "Movement Speed",   EFFECT_AURA,         { UNIT_MOD_END },            0, 0.5f,  -30.0f,  60.0f, true,  SPELL_SPEED, 1 },
+    { 28, "Cooldown Reduction", EFFECT_COOLDOWN,   { UNIT_MOD_END },            0, 0.5f,    0.0f,  50.0f, false },
 };
 
 static StatTemplate const* FindStat(uint32 id)
@@ -144,12 +185,17 @@ struct Settings
     uint32 banishesAtStart = 1;
     uint32 banishEvery     = 10;
     uint32 curseChance     = 10;
+    bool   talentCards     = true;      // talent offers from level 10
+    bool   friendRevive    = true;      // friends can revive a dead player (.wc revive)
+    bool   instanceScaling = true;      // dungeons scale to the group's size
+    uint32 difficulty      = 100;       // percent health and damage of dungeon creatures
 };
 
 static Settings sSettings;
 static std::vector<AbilityTemplate> sAbilities;
 static std::unordered_map<uint32, size_t> sAbilityByCard;    // card id -> index
 static std::unordered_map<uint32, uint32> sCardBySpell;      // any rank -> card id
+static std::unordered_map<uint32, std::vector<uint32>> sTalentRanks;    // talent card id -> its rank spells
 
 struct OwnedAbility
 {
@@ -176,6 +222,9 @@ struct PlayerCards
     std::set<uint32> banished;
     uint32 abilityPicks = 0;
     uint32 statPicks    = 0;
+    uint32 talentPicks  = 0;
+    uint32 ultimatePicks = 0;
+    uint32 respecs      = 0;
     uint32 rerolls      = 0;
     uint32 banishes     = 0;
     uint32 xpBank       = 0;
@@ -184,6 +233,8 @@ struct PlayerCards
     std::vector<Option> offer;
 
     std::map<uint8, float> applied;             // what is applied to the unit right now
+    uint32 appliedSets[MAX_SPELL_SCHOOL] = {};  // school set bonus percent applied
+    uint32 checkTimer   = 0;
     bool   loaded       = false;
     uint32 powerTimer   = 0;
     uint32 sentPower[6] = {};
@@ -193,6 +244,8 @@ struct PlayerCards
 // ============================================================================
 // Helpers
 // ============================================================================
+
+static void ForgetCard(Player* player, struct AbilityTemplate const& ability);
 
 static PlayerCards* Cards(Player const* player)
 {
@@ -320,6 +373,37 @@ static uint32 KnownRank(Player const* player, uint32 firstSpell)
     return known;
 }
 
+// Talent cards: the rank spells of a card (nullptr for an ability card).
+static std::vector<uint32> const* TalentRanks(uint32 cardId)
+{
+    auto itr = sTalentRanks.find(cardId);
+    return itr == sTalentRanks.end() ? nullptr : &itr->second;
+}
+
+// How many ranks of a talent card the player knows (0: none).
+static uint32 TalentRankKnown(Player const* player, std::vector<uint32> const& ranks)
+{
+    uint32 known = 0;
+    for (uint32 i = 0; i < ranks.size(); ++i)
+        if (player->HasSpell(ranks[i]))
+            known = i + 1;
+    return known;
+}
+
+// The rank number (1-based) a card's spell is, ability or talent.
+static uint32 CardRankOf(uint32 cardId, uint32 spellId)
+{
+    if (std::vector<uint32> const* ranks = TalentRanks(cardId))
+    {
+        for (uint32 i = 0; i < ranks->size(); ++i)
+            if ((*ranks)[i] == spellId)
+                return i + 1;
+        return 1;
+    }
+    uint8 rank = sSpellMgr.GetSpellRank(spellId);
+    return rank ? rank : 1;
+}
+
 static AbilityTemplate const* FindAbility(uint32 cardOrSpellId)
 {
     auto byCard = sAbilityByCard.find(cardOrSpellId);
@@ -391,6 +475,8 @@ static float AppliedAmount(Player const* player, StatTemplate const& stat, float
             return total;
         case EFFECT_RESIST_FLAT:
             return std::floor(total * float(player->GetLevel()) / 10.0f);
+        case EFFECT_AURA:
+            return std::round(total);
         default:
             return 0.0f;    // read on demand, nothing to apply
     }
@@ -414,6 +500,17 @@ static void ApplyAmount(Player* player, StatTemplate const& stat, float amount, 
             player->HandleBaseModValue(CRIT_PERCENTAGE, FLAT_MOD, amount, apply);
             player->HandleBaseModValue(RANGED_CRIT_PERCENTAGE, FLAT_MOD, amount, apply);
             break;
+        case EFFECT_AURA:
+            if (!apply)
+                player->RemoveAurasDueToSpell(stat.spell);
+            else if (player->IsAlive())
+            {
+                int32 bp = int32(amount);
+                player->CastCustomSpell(player, stat.spell, bp,
+                    stat.effects >= 2 ? optional<int32>(bp) : optional<int32>(),
+                    stat.effects >= 3 ? optional<int32>(bp) : optional<int32>(), true);
+            }
+            break;
         default:
             break;
     }
@@ -426,11 +523,65 @@ static void ApplyStats(Player* player, PlayerCards& cards)
     {
         float wanted = AppliedAmount(player, stat, StatTotal(&cards, stat.id));
         float& current = cards.applied[stat.id];
+        // A passive aura can go (death, a dispel-all): cast it again.
+        if (stat.effect == EFFECT_AURA && current != 0.0f && !player->HasAura(stat.spell))
+            current = 0.0f;
         if (wanted == current)
             continue;
         ApplyAmount(player, stat, current, false);
         ApplyAmount(player, stat, wanted, true);
         current = wanted;
+    }
+}
+
+// ---- School sets ------------------------------------------------------------
+// Owning several ability cards of one school raises the damage done in it.
+
+static uint32 const SetTiers[][2] = { { 3, 3 }, { 5, 6 }, { 7, 10 }, { 10, 15 } };   // cards, percent
+static char const* const SchoolNames[MAX_SPELL_SCHOOL] = { "Physical", "Holy", "Fire", "Nature", "Frost", "Shadow", "Arcane" };
+
+static void CountSchools(PlayerCards const& cards, uint32 counts[MAX_SPELL_SCHOOL])
+{
+    for (uint32 school = 0; school < MAX_SPELL_SCHOOL; ++school)
+        counts[school] = 0;
+    for (auto const& itr : cards.abilities)
+    {
+        if (itr.first >= TALENT_CARD_BASE)
+            continue;
+        if (SpellEntry const* spell = sSpellMgr.GetSpellEntry(itr.second.spellId))
+            if (spell->School < MAX_SPELL_SCHOOL)
+                ++counts[spell->School];
+    }
+}
+
+static uint32 SetBonus(uint32 count)
+{
+    uint32 bonus = 0;
+    for (auto const& tier : SetTiers)
+        if (count >= tier[0])
+            bonus = tier[1];
+    return bonus;
+}
+
+static void ApplySets(Player* player, PlayerCards& cards)
+{
+    uint32 counts[MAX_SPELL_SCHOOL];
+    CountSchools(cards, counts);
+    for (uint32 school = 0; school < MAX_SPELL_SCHOOL; ++school)
+    {
+        uint32 wanted = SetBonus(counts[school]);
+        uint32 spell = SPELL_SET_BASE + school;
+        if (cards.appliedSets[school] && !player->HasAura(spell))
+            cards.appliedSets[school] = 0;
+        if (wanted == cards.appliedSets[school])
+            continue;
+        player->RemoveAurasDueToSpell(spell);
+        cards.appliedSets[school] = 0;
+        if (wanted && player->IsAlive())
+        {
+            player->CastCustomSpell(player, spell, int32(wanted), optional<int32>(), optional<int32>(), true);
+            cards.appliedSets[school] = wanted;
+        }
     }
 }
 
@@ -461,16 +612,21 @@ static std::string OptionLine(Player const* player, uint32 index, Option const& 
 {
     std::ostringstream line;
     line << "WC~opt~" << index << "~";
-    if (option.kind == OFFER_ABILITY)
+    if (option.kind == OFFER_ABILITY || option.kind == OFFER_TALENT)
     {
         AbilityTemplate const* ability = FindAbility(option.id);
         SpellEntry const* spell = Spell(option.spellId);
-        uint32 known = ability ? KnownRank(player, ability->firstSpell) : 0;
-        line << "a~" << option.id << "~" << option.spellId << "~" << (known ? RankOf(known) : 0) << "~"
-             << RankOf(option.spellId) << "~" << uint32(option.rarity) << "~" << uint32(ability ? ability->classId : 0) << "~"
+        std::vector<uint32> const* ranks = TalentRanks(option.id);
+        uint32 rankFrom = 0;
+        if (ranks)
+            rankFrom = TalentRankKnown(player, *ranks);
+        else if (uint32 known = ability ? KnownRank(player, ability->firstSpell) : 0)
+            rankFrom = RankOf(known);
+        line << (ranks ? "t~" : "a~") << option.id << "~" << option.spellId << "~" << rankFrom << "~"
+             << CardRankOf(option.id, option.spellId) << "~" << uint32(option.rarity) << "~" << uint32(ability ? ability->classId : 0) << "~"
              << (spell ? spell->SpellIconID : 0) << "~" << (spell ? spell->School : 0) << "~"
              << (spell ? spell->powerType : 0) << "~" << (spell ? spell->manaCost : 0) << "~"
-             << Clean(spell ? spell->SpellName[0] : "Unknown");
+             << Clean(spell ? spell->SpellName[0] : "Unknown") << "~" << (ranks ? ranks->size() : 0);
     }
     else
     {
@@ -491,7 +647,8 @@ static void SendOffer(Player* player, PlayerCards const& cards)
         return;
     }
     std::ostringstream head;
-    head << "WC~offer~" << (cards.offerKind == OFFER_ABILITY ? "a" : "s") << "~" << cards.offer.size() << "~" << SkipGold(player);
+    char const* kinds[] = { "", "a", "s", "t", "u" };
+    head << "WC~offer~" << kinds[std::min<uint8>(cards.offerKind, OFFER_ULTIMATE)] << "~" << cards.offer.size() << "~" << SkipGold(player);
     Send(player, head.str());
     for (uint32 i = 0; i < cards.offer.size(); ++i)
         Send(player, OptionLine(player, i + 1, cards.offer[i]));
@@ -505,13 +662,56 @@ static void SendCards(Player* player, PlayerCards const& cards)
     {
         SpellEntry const* spell = Spell(itr.second.spellId);
         AbilityTemplate const* ability = FindAbility(itr.first);
+        std::vector<uint32> const* ranks = TalentRanks(itr.first);
         std::ostringstream line;
-        line << "WC~card~" << itr.first << "~" << itr.second.spellId << "~" << RankOf(itr.second.spellId) << "~"
+        line << "WC~card~" << itr.first << "~" << itr.second.spellId << "~" << CardRankOf(itr.first, itr.second.spellId) << "~"
              << uint32(ability ? ability->classId : 0) << "~" << (spell ? spell->SpellIconID : 0) << "~"
-             << Clean(spell ? spell->SpellName[0] : "Unknown");
+             << Clean(spell ? spell->SpellName[0] : "Unknown") << "~" << (ranks ? "t" : "a") << "~" << (ranks ? ranks->size() : 0)
+             << "~" << uint32(ability ? ability->rarity : 0) << "~" << (spell ? spell->School : 0);
         Send(player, line.str());
     }
     Send(player, "WC~cards~end");
+
+    // School sets: how many cards of each school, the bonus now and the next step.
+    uint32 counts[MAX_SPELL_SCHOOL];
+    CountSchools(cards, counts);
+    Send(player, "WC~sets~begin");
+    for (uint32 school = 0; school < MAX_SPELL_SCHOOL; ++school)
+    {
+        if (!counts[school])
+            continue;
+        uint32 nextAt = 0, nextBonus = 0;
+        for (auto const& tier : SetTiers)
+            if (counts[school] < tier[0])
+            {
+                nextAt = tier[0];
+                nextBonus = tier[1];
+                break;
+            }
+        std::ostringstream line;
+        line << "WC~set~" << school << "~" << SchoolNames[school] << "~" << counts[school] << "~" << SetBonus(counts[school])
+             << "~" << nextAt << "~" << nextBonus;
+        Send(player, line.str());
+    }
+    Send(player, "WC~sets~end");
+}
+
+// Every card in the game, for the card book.
+void SendBook(Player* player)
+{
+    Send(player, "WC~book~begin");
+    for (AbilityTemplate const& ability : sAbilities)
+    {
+        SpellEntry const* spell = Spell(ability.firstSpell);
+        if (!spell)
+            continue;
+        std::ostringstream line;
+        line << "WC~bk~" << ability.cardId << "~" << ability.firstSpell << "~" << uint32(ability.classId) << "~"
+             << spell->SpellIconID << "~" << uint32(ability.rarity) << "~" << ability.minLevel << "~"
+             << Clean(spell->SpellName[0]) << "~" << (ability.talent ? "t" : (ability.kind == 1 ? "r" : "a"));
+        Send(player, line.str());
+    }
+    Send(player, "WC~book~end");
 }
 
 static void SendStats(Player* player, PlayerCards const& cards)
@@ -573,7 +773,7 @@ static void AbilityCandidates(Player const* player, PlayerCards const& cards, st
     uint8 playerClass = player->GetClass();
     for (AbilityTemplate const& ability : sAbilities)
     {
-        if (exclude.count(ability.cardId) || cards.banished.count(ability.cardId))
+        if (ability.talent || exclude.count(ability.cardId) || cards.banished.count(ability.cardId))
             continue;
         if (ability.classOnly && ability.classId != playerClass)
             continue;
@@ -602,12 +802,88 @@ static void AbilityCandidates(Player const* player, PlayerCards const& cards, st
 static Option AbilityOption(Candidate const& candidate)
 {
     Option option;
-    option.kind = OFFER_ABILITY;
+    option.kind = candidate.cardId >= TALENT_CARD_BASE ? OFFER_TALENT : OFFER_ABILITY;
     option.id = candidate.cardId;
     option.spellId = candidate.spellId;
     if (AbilityTemplate const* ability = FindAbility(candidate.cardId))
         option.rarity = ability->rarity;
     return option;
+}
+
+// Talent cards the player could take now: a new talent once its tier's level
+// is reached (tier 1 at 10, each tier 5 levels later), a rank every 2 levels.
+// levelBonus lets ultimate offers reach a tier or two early.
+static void TalentCandidates(Player const* player, PlayerCards const& cards, std::set<uint32> const& exclude,
+                             uint32 levelBonus, uint8 minRow, std::vector<Candidate>& out)
+{
+    uint32 level = player->GetLevel() + levelBonus;
+    uint8 playerClass = player->GetClass();
+    for (AbilityTemplate const& ability : sAbilities)
+    {
+        if (!ability.talent || ability.row < minRow || ability.minLevel > level)
+            continue;
+        if (exclude.count(ability.cardId) || cards.banished.count(ability.cardId))
+            continue;
+        std::vector<uint32> const* ranks = TalentRanks(ability.cardId);
+        if (!ranks)
+            continue;
+        uint32 known = TalentRankKnown(player, *ranks);
+        if (known >= ranks->size())
+            continue;
+        if (known && level < ability.minLevel + known * 2)
+            continue;
+        float weight = ability.weight * RarityWeight[std::min<uint8>(ability.rarity, MAX_RARITY - 1)];
+        if (ability.classId == playerClass)
+            weight *= sSettings.ownClassWeight;
+        if (known)
+            weight *= sSettings.rankUpWeight;
+        out.push_back({ ability.cardId, (*ranks)[known], weight });
+    }
+}
+
+static void FillOffer(PlayerCards& cards, std::vector<Candidate> const& pool, uint32 count)
+{
+    std::vector<bool> taken(pool.size(), false);
+    while (cards.offer.size() < count)
+    {
+        int index = PickWeighted(pool, taken);
+        if (index < 0)
+            break;
+        taken[index] = true;
+        cards.offer.push_back(AbilityOption(pool[index]));
+    }
+}
+
+static bool DealTalentOffer(Player const* player, PlayerCards& cards)
+{
+    cards.offer.clear();
+    std::vector<Candidate> pool;
+    TalentCandidates(player, cards, {}, 0, 0, pool);
+    FillOffer(cards, pool, std::max<uint32>(1, sSettings.cardsPerOffer));
+    cards.offerKind = cards.offer.empty() ? OFFER_NONE : OFFER_TALENT;
+    return !cards.offer.empty();
+}
+
+// Ultimates: the top-tier talents (two tiers early) and the epic and
+// legendary abilities, every card shown as legendary.
+static bool DealUltimateOffer(Player const* player, PlayerCards& cards)
+{
+    cards.offer.clear();
+    std::vector<Candidate> pool, fresh, rankUps;
+    if (sSettings.talentCards)
+        TalentCandidates(player, cards, {}, 10, 3, pool);
+    AbilityCandidates(player, cards, {}, fresh, rankUps);
+    for (Candidate const& candidate : fresh)
+        if (AbilityTemplate const* ability = FindAbility(candidate.cardId))
+            if (ability->rarity >= RARITY_EPIC)
+                pool.push_back({ candidate.cardId, candidate.spellId, candidate.weight * 8.0f });
+    if (pool.size() < 2)
+        TalentCandidates(player, cards, {}, 10, 0, pool);
+    FillOffer(cards, pool, std::max<uint32>(1, sSettings.cardsPerOffer));
+    for (Option& option : cards.offer)
+        option.rarity = RARITY_LEGENDARY;
+    cards.offerKind = cards.offer.empty() ? OFFER_NONE : OFFER_ULTIMATE;
+    return !cards.offer.empty();
 }
 
 static bool DealAbilityOffer(Player const* player, PlayerCards& cards)
@@ -691,11 +967,18 @@ static bool DealStatOffer(Player const* player, PlayerCards& cards)
     return true;
 }
 
-// Deal the next waiting offer: abilities first, then stats.
+// Deal the next waiting offer: ultimates, abilities, talents, then stats.
 static void DealNext(Player* player, PlayerCards& cards)
 {
     if (cards.offerKind != OFFER_NONE)
         return;
+    while (cards.ultimatePicks > 0)
+    {
+        if (DealUltimateOffer(player, cards))
+            return;
+        --cards.ultimatePicks;
+        ++cards.abilityPicks;
+    }
     while (cards.abilityPicks > 0)
     {
         if (DealAbilityOffer(player, cards))
@@ -704,6 +987,14 @@ static void DealNext(Player* player, PlayerCards& cards)
         --cards.abilityPicks;
         ++cards.statPicks;
         Send(player, "WC~picked~No new abilities to learn right now: you get a stat card instead.");
+    }
+    while (cards.talentPicks > 0)
+    {
+        if (sSettings.talentCards && DealTalentOffer(player, cards))
+            return;
+        // No talent to take (or talent cards are off): a stat pick instead.
+        --cards.talentPicks;
+        ++cards.statPicks;
     }
     if (cards.statPicks > 0)
         DealStatOffer(player, cards);
@@ -715,6 +1006,10 @@ static void FinishPick(Player* player, PlayerCards& cards, uint8 kind)
         --cards.abilityPicks;
     else if (kind == OFFER_STAT && cards.statPicks > 0)
         --cards.statPicks;
+    else if (kind == OFFER_TALENT && cards.talentPicks > 0)
+        --cards.talentPicks;
+    else if (kind == OFFER_ULTIMATE && cards.ultimatePicks > 0)
+        --cards.ultimatePicks;
     cards.offer.clear();
     cards.offerKind = OFFER_NONE;
     DealNext(player, cards);
@@ -724,6 +1019,11 @@ static void FinishPick(Player* player, PlayerCards& cards, uint8 kind)
 
 static void LearnAbility(Player* player, PlayerCards& cards, uint32 cardId, uint32 spellId)
 {
+    // A talent's new rank replaces the one before it.
+    if (std::vector<uint32> const* ranks = TalentRanks(cardId))
+        for (uint32 rank : *ranks)
+            if (rank != spellId && player->HasSpell(rank))
+                player->RemoveSpell(rank, false, false);
     if (!player->HasSpell(spellId))
         player->LearnSpell(spellId, false);
     OwnedAbility& owned = cards.abilities[cardId];
@@ -740,8 +1040,8 @@ static std::string SerializeOffer(PlayerCards const& cards)
     std::ostringstream out;
     for (Option const& option : cards.offer)
     {
-        if (option.kind == OFFER_ABILITY)
-            out << "a:" << option.id << ":" << option.spellId << ":" << uint32(option.rarity) << ";";
+        if (option.kind == OFFER_ABILITY || option.kind == OFFER_TALENT)
+            out << (option.kind == OFFER_TALENT ? "t:" : "a:") << option.id << ":" << option.spellId << ":" << uint32(option.rarity) << ";";
         else
             out << "s:" << option.id << ":" << uint32(option.rarity) << ":" << Num(option.value) << ":"
                 << uint32(option.curseStat) << ":" << Num(option.curseValue) << ";";
@@ -762,9 +1062,9 @@ static void ParseOffer(PlayerCards& cards, std::string const& text)
         while (std::getline(fields, field, ':'))
             f.push_back(field);
         Option option;
-        if (f.size() >= 4 && f[0] == "a")
+        if (f.size() >= 4 && (f[0] == "a" || f[0] == "t"))
         {
-            option.kind = OFFER_ABILITY;
+            option.kind = f[0] == "t" ? OFFER_TALENT : OFFER_ABILITY;
             option.id = strtoul(f[1].c_str(), nullptr, 10);
             option.spellId = strtoul(f[2].c_str(), nullptr, 10);
             option.rarity = uint8(strtoul(f[3].c_str(), nullptr, 10));
@@ -801,10 +1101,15 @@ void LoadFromDB()
     sSettings.banishesAtStart = std::max<int32>(sConfig.GetIntDefault("WildCards.BanishesAtStart", 1), 0);
     sSettings.banishEvery     = std::max<int32>(sConfig.GetIntDefault("WildCards.BanishEvery", 10), 1);
     sSettings.curseChance     = std::min<uint32>(std::max<int32>(sConfig.GetIntDefault("WildCards.CurseChance", 10), 0), 100);
+    sSettings.talentCards     = sConfig.GetBoolDefault("WildCards.TalentCards", true);
+    sSettings.friendRevive    = sConfig.GetBoolDefault("WildCards.FriendRevive", true);
+    sSettings.instanceScaling = sConfig.GetBoolDefault("WildCards.InstanceScaling", true);
+    sSettings.difficulty      = std::min<uint32>(std::max<int32>(sConfig.GetIntDefault("WildCards.Difficulty", 100), 50), 200);
 
     sAbilities.clear();
     sAbilityByCard.clear();
     sCardBySpell.clear();
+    sTalentRanks.clear();
 
     std::unique_ptr<QueryResult> result = WorldDatabase.Query(
         "SELECT `card_id`, `spell_id`, `class_id`, `kind`, `rarity`, `weight`, `class_only` "
@@ -844,6 +1149,49 @@ void LoadFromDB()
         sAbilities.push_back(ability);
     } while (result->NextRow());
 
+    // Talent cards: every class's talents, from the game's own talent data.
+    // A talent already in the pool as an ability card (an active 31-pointer)
+    // stays an ability card.
+    uint32 talents = 0;
+    for (uint32 i = 0; i < sTalentStore.GetNumRows(); ++i)
+    {
+        TalentEntry const* talent = sTalentStore.LookupEntry(i);
+        if (!talent)
+            continue;
+        TalentTabEntry const* tab = sTalentTabStore.LookupEntry(talent->TalentTab);
+        if (!tab)
+            continue;
+        uint8 classId = 0;
+        for (uint8 c = 1; c < 32; ++c)
+            if (tab->ClassMask == (1u << (c - 1)))
+                classId = c;
+        if (!classId)
+            continue;
+        std::vector<uint32> ranks;
+        for (uint32 r = 0; r < MAX_TALENT_RANK; ++r)
+            if (talent->RankID[r] && Spell(talent->RankID[r]))
+                ranks.push_back(talent->RankID[r]);
+        if (ranks.empty() || sCardBySpell.count(ranks[0]))
+            continue;
+
+        AbilityTemplate card;
+        card.cardId = TALENT_CARD_BASE + talent->TalentID;
+        card.firstSpell = ranks[0];
+        card.classId = classId;
+        card.kind = KIND_TALENT;
+        card.talent = true;
+        card.row = uint8(std::min<uint32>(talent->Row, 6));
+        card.rarity = card.row <= 1 ? RARITY_COMMON : card.row <= 3 ? RARITY_RARE : card.row <= 5 ? RARITY_EPIC : RARITY_LEGENDARY;
+        card.minLevel = 10 + card.row * 5;
+        card.weight = 100.0f;
+        sAbilityByCard[card.cardId] = sAbilities.size();
+        for (uint32 rank : ranks)
+            sCardBySpell[rank] = card.cardId;
+        sTalentRanks[card.cardId] = ranks;
+        sAbilities.push_back(card);
+        ++talents;
+    }
+
     // The host's own settings for this world override the config file.
     if (std::unique_ptr<QueryResult> saved = CharacterDatabase.Query("SELECT `name`, `value` FROM `wildcards_settings`"))
     {
@@ -855,8 +1203,8 @@ void LoadFromDB()
         } while (saved->NextRow());
     }
 
-    sLog.Out(LOG_BASIC, LOG_LVL_MINIMAL, ">> Wild Cards: %u ability cards loaded (%u skipped), %u stat cards, %u cards per offer, stat offer every %u levels.",
-        uint32(sAbilities.size()), skipped, uint32(sizeof(StatList) / sizeof(StatList[0])), sSettings.cardsPerOffer, sSettings.statInterval);
+    sLog.Out(LOG_BASIC, LOG_LVL_MINIMAL, ">> Wild Cards: %u ability cards loaded (%u skipped), %u talent cards, %u stat cards, %u cards per offer, stat offer every %u levels.",
+        uint32(sAbilities.size()) - talents, skipped, talents, uint32(sizeof(StatList) / sizeof(StatList[0])), sSettings.cardsPerOffer, sSettings.statInterval);
 }
 
 void OnLogin(Player* player)
@@ -878,7 +1226,8 @@ void OnLogin(Player* player)
     uint32 level = player->GetLevel();
 
     if (std::unique_ptr<QueryResult> state = CharacterDatabase.PQuery(
-            "SELECT `ability_picks`, `stat_picks`, `rerolls`, `banishes`, `xp_bank`, `bonus_picks`, `offer_kind`, `offer` "
+            "SELECT `ability_picks`, `stat_picks`, `rerolls`, `banishes`, `xp_bank`, `bonus_picks`, `offer_kind`, `offer`, "
+            "`talent_picks`, `ultimate_picks`, `respecs` "
             "FROM `character_wildcards_state` WHERE `guid` = %u", guid))
     {
         Field* f = state->Fetch();
@@ -890,6 +1239,9 @@ void OnLogin(Player* player)
         cards->bonusPicks = f[5].GetUInt32();
         cards->offerKind = f[6].GetUInt8();
         ParseOffer(*cards, f[7].GetCppString());
+        cards->talentPicks = f[8].GetUInt32();
+        cards->ultimatePicks = f[9].GetUInt32();
+        cards->respecs = f[10].GetUInt32();
         if (cards->offer.empty())
             cards->offerKind = OFFER_NONE;
     }
@@ -899,6 +1251,8 @@ void OnLogin(Player* player)
         // level it already has is a pick waiting.
         cards->abilityPicks = level > 1 ? level - 1 : 0;
         cards->statPicks = level / sSettings.statInterval;
+        cards->talentPicks = level >= 10 ? level - 9 : 0;
+        cards->ultimatePicks = (level >= 20) + (level >= 40) + (level >= 60);
         cards->rerolls = sSettings.rerollsAtStart + level / sSettings.rerollEvery;
         cards->banishes = sSettings.banishesAtStart + level / sSettings.banishEvery;
     }
@@ -952,6 +1306,7 @@ void OnLogin(Player* player)
     bool fullHealth = player->GetHealth() >= player->GetMaxHealth();
     bool fullMana = player->GetPower(POWER_MANA) >= player->GetMaxPower(POWER_MANA);
     ApplyStats(player, *cards);
+    ApplySets(player, *cards);
     if (fullHealth && player->IsAlive())
         player->SetHealth(player->GetMaxHealth());
     if (fullMana)
@@ -1016,10 +1371,10 @@ void OnSave(Player* player)
     }
 
     CharacterDatabase.PExecute(
-        "REPLACE INTO `character_wildcards_state` (`guid`, `ability_picks`, `stat_picks`, `rerolls`, `banishes`, `xp_bank`, `bonus_picks`, `offer_kind`, `offer`) "
-        "VALUES (%u, %u, %u, %u, %u, %u, %u, %u, '%s')",
-        guid, cards->abilityPicks, cards->statPicks, cards->rerolls, cards->banishes, cards->xpBank, cards->bonusPicks,
-        uint32(cards->offerKind), SerializeOffer(*cards).c_str());
+        "REPLACE INTO `character_wildcards_state` (`guid`, `ability_picks`, `stat_picks`, `talent_picks`, `ultimate_picks`, `rerolls`, `banishes`, "
+        "`xp_bank`, `bonus_picks`, `respecs`, `offer_kind`, `offer`) VALUES (%u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, '%s')",
+        guid, cards->abilityPicks, cards->statPicks, cards->talentPicks, cards->ultimatePicks, cards->rerolls, cards->banishes,
+        cards->xpBank, cards->bonusPicks, cards->respecs, uint32(cards->offerKind), SerializeOffer(*cards).c_str());
 }
 
 void DeleteCharacter(uint32 lowGuid)
@@ -1052,6 +1407,10 @@ void OnLevelChanged(Player* player, uint32 oldLevel)
         ++cards->abilityPicks;
         if (level % sSettings.statInterval == 0)
             ++cards->statPicks;
+        if (level >= 10)
+            ++cards->talentPicks;
+        if (level == 20 || level == 40 || level == 60)
+            ++cards->ultimatePicks;
         if (level % sSettings.rerollEvery == 0)
             ++cards->rerolls;
         if (level % sSettings.banishEvery == 0)
@@ -1103,6 +1462,19 @@ void OnUpdate(Player* player, uint32 diff)
     if (!cards || !cards->loaded)
         return;
 
+    // Stat card and set auras, back after death or anything that removed them.
+    if (cards->checkTimer > diff)
+        cards->checkTimer -= diff;
+    else
+    {
+        cards->checkTimer = 2000;
+        if (player->IsAlive())
+        {
+            ApplyStats(player, *cards);
+            ApplySets(player, *cards);
+        }
+    }
+
     if (cards->powerTimer > diff)
     {
         cards->powerTimer -= diff;
@@ -1152,6 +1524,237 @@ float LifestealFraction(Player const* player)
     return std::max(0.0f, std::min(StatTotal(Cards(player), 42), 20.0f)) / 100.0f;
 }
 
+float CooldownReduction(Player const* player)
+{
+    return std::max(0.0f, std::min(StatTotal(Cards(player), 28), 50.0f)) / 100.0f;
+}
+
+bool TalentPointsOff()
+{
+    return sSettings.enabled && sSettings.talentCards;
+}
+
+// ============================================================================
+// More picks from the host, the Card Reader, friend revive
+// ============================================================================
+
+bool AddKindPick(Player* target, std::string const& kind, uint32 count, std::string& result)
+{
+    PlayerCards* cards = Cards(target);
+    if (!cards)
+    {
+        result = "That player has no cards loaded.";
+        return false;
+    }
+    count = std::max<uint32>(1, std::min<uint32>(count, 100));
+    if (kind == "talent")
+        cards->talentPicks += count;
+    else if (kind == "ultimate")
+        cards->ultimatePicks += count;
+    else
+        return AddPick(target, kind == "stat", count, result);
+    DealNext(target, *cards);
+    SendOffer(target, *cards);
+    SendState(target, *cards);
+    result = std::string("Gave ") + target->GetName() + " " + std::to_string(count) + " " + kind + " pick(s).";
+    return true;
+}
+
+static uint32 ReaderPrice(Player const* player, PlayerCards const& cards)
+{
+    uint32 level = player->GetLevel();
+    return (1000 + level * level * 12) * (2 + cards.respecs) / 2;
+}
+
+static bool NearReader(Player* player)
+{
+    return player->FindNearestCreature(CARD_READER_ENTRY, 15.0f) != nullptr;
+}
+
+bool ShowReader(Player* player, std::string& error)
+{
+    PlayerCards* cards = Cards(player);
+    if (!cards || !cards->loaded)
+        return false;
+    if (!NearReader(player))
+    {
+        error = "Find a Card Reader: there is one in every capital's inn.";
+        return false;
+    }
+    Send(player, "WC~reader~" + std::to_string(ReaderPrice(player, *cards)) + "~" + std::to_string(cards->respecs));
+    return true;
+}
+
+bool Unlearn(Player* player, uint32 cardId, std::string& error)
+{
+    PlayerCards* cards = Cards(player);
+    if (!cards || !cards->loaded)
+        return false;
+    if (!NearReader(player))
+    {
+        error = "Find a Card Reader: there is one in every capital's inn.";
+        return false;
+    }
+    AbilityTemplate const* ability = FindAbility(cardId);
+    if (!ability || !cards->abilities.count(cardId))
+    {
+        error = "You don't have that card.";
+        return false;
+    }
+    uint32 price = ReaderPrice(player, *cards);
+    if (player->GetMoney() < price)
+    {
+        error = "The Card Reader asks " + std::to_string(price / 10000) + "g " + std::to_string(price / 100 % 100) + "s for that.";
+        return false;
+    }
+    player->ModifyMoney(-int32(price));
+    cards->abilities.erase(cardId);
+    ForgetCard(player, *ability);
+    ++cards->respecs;
+    if (ability->talent)
+        ++cards->talentPicks;
+    else
+        ++cards->abilityPicks;
+    SpellEntry const* spell = Spell(ability->firstSpell);
+    Send(player, std::string("WC~picked~The Card Reader takes back ") + Clean(spell ? spell->SpellName[0] : "the card")
+         + ": you have a new " + (ability->talent ? "talent" : "ability") + " pick.");
+    ApplySets(player, *cards);
+    SendCards(player, *cards);
+    DealNext(player, *cards);
+    SendOffer(player, *cards);
+    SendState(player, *cards);
+    Send(player, "WC~reader~" + std::to_string(ReaderPrice(player, *cards)) + "~" + std::to_string(cards->respecs));
+    return true;
+}
+
+// A friend standing over a dead player's body (or corpse) brings them back.
+bool Revive(Player* player, std::string const& name, std::string& error)
+{
+    if (!sSettings.friendRevive)
+    {
+        error = "The host has friend revive turned off.";
+        return false;
+    }
+    if (!player->IsAlive())
+    {
+        error = "You can't revive anyone while you're dead.";
+        return false;
+    }
+    std::string wanted = name;
+    if (!normalizePlayerName(wanted))
+    {
+        error = "Who? Type their name.";
+        return false;
+    }
+    Player* target = ObjectAccessor::FindPlayerByName(wanted.c_str());
+    if (!target || target == player || target->IsAlive())
+    {
+        error = "They aren't dead.";
+        return false;
+    }
+    if (target->GetMapId() != player->GetMapId())
+    {
+        error = "You need to be where they died.";
+        return false;
+    }
+    float distance = target->IsWithinDistInMap(player, 12.0f) ? 0.0f : 100.0f;
+    if (Corpse* corpse = target->GetCorpse())
+        if (corpse->GetMapId() == player->GetMapId() && player->IsWithinDist3d(corpse->GetPositionX(), corpse->GetPositionY(), corpse->GetPositionZ(), 12.0f))
+            distance = 0.0f;
+    if (distance > 0.0f)
+    {
+        error = "Stand next to their body to revive them.";
+        return false;
+    }
+    if (player->IsInCombat())
+    {
+        error = "You can't revive anyone in combat.";
+        return false;
+    }
+    // A ghost comes back at the corpse, where the friend is standing.
+    if (target->GetCorpse() && !target->IsWithinDistInMap(player, 12.0f))
+        target->TeleportTo(player->GetMapId(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ(), player->GetOrientation());
+    target->ResurrectPlayer(0.5f);
+    target->SpawnCorpseBones();
+    ChatHandler(target).PSendSysMessage("|cff20ff20%s revived you.|r", player->GetName());
+    ChatHandler(player).PSendSysMessage("|cff20ff20You revived %s.|r", target->GetName());
+    return true;
+}
+
+// ============================================================================
+// Dungeon scaling
+// ============================================================================
+// Dungeon creatures scale with the group: health and damage drop for a small
+// group (a 5-player dungeon is 35% health and 55% damage for one player), then
+// the host's difficulty multiplies both. Set when a creature spawns and again
+// whenever it starts a fight, so it follows players joining and leaving.
+
+static void ScaleCreature(Creature* creature)
+{
+    if (!sSettings.enabled || !creature || creature->IsPet() || creature->GetCharmerOrOwnerGuid())
+        return;
+    DungeonMap* map = dynamic_cast<DungeonMap*>(creature->FindMap());
+    if (!map)
+        return;
+
+    float health = 1.0f, damage = 1.0f;
+    if (sSettings.instanceScaling)
+    {
+        uint32 players = std::max<uint32>(1, map->GetPlayersCountExceptGMs());
+        uint32 maxPlayers = std::max<uint32>(1, map->GetMaxPlayers());
+        float ratio = std::min(1.0f, float(players) / float(maxPlayers));
+        health = 0.35f + 0.65f * ratio;
+        damage = 0.55f + 0.45f * ratio;
+    }
+    health *= float(sSettings.difficulty) / 100.0f;
+    damage *= float(sSettings.difficulty) / 100.0f;
+
+    float healthPct = std::round((health - 1.0f) * 100.0f);
+    float damagePct = std::round((damage - 1.0f) * 100.0f);
+    if (healthPct == creature->m_wildCardsHealthPct && damagePct == creature->m_wildCardsDamagePct)
+        return;
+
+    float percent = creature->GetMaxHealth() ? creature->GetHealthPercent() : 100.0f;
+    if (creature->m_wildCardsHealthPct != 0.0f)
+        creature->HandleStatModifier(UNIT_MOD_HEALTH, TOTAL_PCT, creature->m_wildCardsHealthPct, false);
+    if (healthPct != 0.0f)
+        creature->HandleStatModifier(UNIT_MOD_HEALTH, TOTAL_PCT, healthPct, true);
+    creature->m_wildCardsHealthPct = healthPct;
+
+    for (UnitMods mod : { UNIT_MOD_DAMAGE_MAINHAND, UNIT_MOD_DAMAGE_OFFHAND, UNIT_MOD_DAMAGE_RANGED })
+    {
+        if (creature->m_wildCardsDamagePct != 0.0f)
+            creature->HandleStatModifier(mod, TOTAL_PCT, creature->m_wildCardsDamagePct, false);
+        if (damagePct != 0.0f)
+            creature->HandleStatModifier(mod, TOTAL_PCT, damagePct, true);
+    }
+    creature->m_wildCardsDamagePct = damagePct;
+
+    if (creature->IsAlive())
+        creature->SetHealthPercent(percent);
+}
+
+void OnCreatureCreated(Creature* creature)
+{
+    // A respawn's SelectLevel set the base values again: take the old
+    // scaling off and put the current one on, so the totals are recomputed.
+    if (!creature)
+        return;
+    if (creature->m_wildCardsHealthPct != 0.0f)
+        creature->HandleStatModifier(UNIT_MOD_HEALTH, TOTAL_PCT, creature->m_wildCardsHealthPct, false);
+    if (creature->m_wildCardsDamagePct != 0.0f)
+        for (UnitMods mod : { UNIT_MOD_DAMAGE_MAINHAND, UNIT_MOD_DAMAGE_OFFHAND, UNIT_MOD_DAMAGE_RANGED })
+            creature->HandleStatModifier(mod, TOTAL_PCT, creature->m_wildCardsDamagePct, false);
+    creature->m_wildCardsHealthPct = 0.0f;
+    creature->m_wildCardsDamagePct = 0.0f;
+    ScaleCreature(creature);
+}
+
+void OnCreatureCombat(Creature* creature)
+{
+    ScaleCreature(creature);
+}
+
 // ============================================================================
 // Player actions
 // ============================================================================
@@ -1198,7 +1801,7 @@ bool Pick(Player* player, uint32 index, std::string& error)
 
     Option const option = cards->offer[index - 1];
     uint8 kind = cards->offerKind;
-    if (option.kind == OFFER_ABILITY)
+    if (option.kind == OFFER_ABILITY || option.kind == OFFER_TALENT)
     {
         AbilityTemplate const* ability = FindAbility(option.id);
         SpellEntry const* spell = Spell(option.spellId);
@@ -1207,12 +1810,19 @@ bool Pick(Player* player, uint32 index, std::string& error)
             error = "That card no longer exists.";
             return false;
         }
-        bool rankUp = KnownRank(player, ability->firstSpell) != 0;
+        std::vector<uint32> const* ranks = TalentRanks(option.id);
+        bool rankUp = ranks ? TalentRankKnown(player, *ranks) != 0 : KnownRank(player, ability->firstSpell) != 0;
         LearnAbility(player, *cards, option.id, option.spellId);
+        if (!rankUp && !spell->IsPassiveSpell())
+            Send(player, "WC~learn~" + std::to_string(option.spellId) + "~" + Clean(spell->SpellName[0]));
         std::ostringstream text;
-        text << "WC~picked~" << (rankUp ? "Ranked up " : "Learned ") << Clean(spell->SpellName[0])
-             << " (Rank " << RankOf(option.spellId) << ")";
+        text << "WC~picked~" << (rankUp ? "Ranked up " : "Learned ") << (ranks ? "talent " : "") << Clean(spell->SpellName[0])
+             << " (Rank " << CardRankOf(option.id, option.spellId);
+        if (ranks)
+            text << "/" << ranks->size();
+        text << ")";
         Send(player, text.str());
+        ApplySets(player, *cards);
         SendCards(player, *cards);
     }
     else
@@ -1255,12 +1865,14 @@ bool Reroll(Player* player, std::string& error)
         return false;
     }
     --cards->rerolls;
+    bool dealt = false;
     if (cards->offerKind == OFFER_ABILITY)
-    {
-        if (!DealAbilityOffer(player, *cards))
-            DealStatOffer(player, *cards);
-    }
-    else
+        dealt = DealAbilityOffer(player, *cards);
+    else if (cards->offerKind == OFFER_TALENT)
+        dealt = DealTalentOffer(player, *cards);
+    else if (cards->offerKind == OFFER_ULTIMATE)
+        dealt = DealUltimateOffer(player, *cards);
+    if (!dealt)
         DealStatOffer(player, *cards);
     SendOffer(player, *cards);
     SendState(player, *cards);
@@ -1275,9 +1887,9 @@ bool Banish(Player* player, uint32 index, std::string& error)
         error = "There is no card offer waiting.";
         return false;
     }
-    if (cards->offerKind != OFFER_ABILITY)
+    if (cards->offerKind == OFFER_STAT)
     {
-        error = "Only ability cards can be banished.";
+        error = "Stat cards can't be banished.";
         return false;
     }
     if (index < 1 || index > cards->offer.size())
@@ -1292,9 +1904,10 @@ bool Banish(Player* player, uint32 index, std::string& error)
     }
     Option const& option = cards->offer[index - 1];
     AbilityTemplate const* ability = FindAbility(option.id);
-    if (ability && KnownRank(player, ability->firstSpell))
+    std::vector<uint32> const* banishedRanks = TalentRanks(option.id);
+    if (ability && (banishedRanks ? TalentRankKnown(player, *banishedRanks) : KnownRank(player, ability->firstSpell)))
     {
-        error = "You can't banish an ability you already know.";
+        error = "You can't banish a card you already have.";
         return false;
     }
 
@@ -1306,12 +1919,21 @@ bool Banish(Player* player, uint32 index, std::string& error)
     for (Option const& other : cards->offer)
         onTable.insert(other.id);
     std::vector<Candidate> fresh, rankUps;
-    AbilityCandidates(player, *cards, onTable, fresh, rankUps);
-    fresh.insert(fresh.end(), rankUps.begin(), rankUps.end());
+    if (cards->offerKind == OFFER_TALENT)
+        TalentCandidates(player, *cards, onTable, 0, 0, fresh);
+    else
+    {
+        AbilityCandidates(player, *cards, onTable, fresh, rankUps);
+        fresh.insert(fresh.end(), rankUps.begin(), rankUps.end());
+    }
     std::vector<bool> taken(fresh.size(), false);
     int replacement = PickWeighted(fresh, taken);
     if (replacement >= 0)
+    {
         cards->offer[index - 1] = AbilityOption(fresh[replacement]);
+        if (cards->offerKind == OFFER_ULTIMATE)
+            cards->offer[index - 1].rarity = RARITY_LEGENDARY;
+    }
     else
         cards->offer.erase(cards->offer.begin() + (index - 1));
 
@@ -1372,14 +1994,35 @@ bool GiveAbility(Player* target, uint32 cardOrSpellId, std::string& result)
         result = "No ability card has that card or spell id.";
         return false;
     }
-    uint32 spellId = BestRankFor(ability->firstSpell, target->GetLevel());
+    uint32 spellId = 0;
+    if (std::vector<uint32> const* ranks = TalentRanks(ability->cardId))
+        spellId = (*ranks)[std::min<uint32>(TalentRankKnown(target, *ranks), ranks->size() - 1)];
+    else
+        spellId = BestRankFor(ability->firstSpell, target->GetLevel());
     if (!spellId)
         spellId = ability->firstSpell;
     LearnAbility(target, *cards, ability->cardId, spellId);
     SpellEntry const* spell = Spell(spellId);
-    result = std::string("Gave ") + target->GetName() + " " + (spell ? spell->SpellName[0] : "?") + " (Rank " + std::to_string(RankOf(spellId)) + ").";
+    result = std::string("Gave ") + target->GetName() + " " + (spell ? spell->SpellName[0] : "?") + " (Rank " + std::to_string(CardRankOf(ability->cardId, spellId)) + ").";
+    ApplySets(target, *cards);
     SendCards(target, *cards);
     return true;
+}
+
+// Removes every rank of a card's spell from the player.
+static void ForgetCard(Player* player, AbilityTemplate const& ability)
+{
+    if (std::vector<uint32> const* ranks = TalentRanks(ability.cardId))
+    {
+        for (uint32 rank : *ranks)
+            if (player->HasSpell(rank))
+                player->RemoveSpell(rank, false, false);
+        return;
+    }
+    uint32 guard = 0;
+    for (uint32 spell = ability.firstSpell; spell && guard < 32; spell = NextRank(spell), ++guard)
+        if (player->HasSpell(spell))
+            player->RemoveSpell(spell, false, false);
 }
 
 bool TakeAbility(Player* target, uint32 cardOrSpellId, std::string& result)
@@ -1392,10 +2035,8 @@ bool TakeAbility(Player* target, uint32 cardOrSpellId, std::string& result)
         return false;
     }
     cards->abilities.erase(ability->cardId);
-    uint32 guard = 0;
-    for (uint32 spell = ability->firstSpell; spell && guard < 32; spell = NextRank(spell), ++guard)
-        if (target->HasSpell(spell))
-            target->RemoveSpell(spell, false, false);
+    ForgetCard(target, *ability);
+    ApplySets(target, *cards);
     SpellEntry const* spell = Spell(ability->firstSpell);
     result = std::string("Took ") + (spell ? spell->SpellName[0] : "?") + " from " + target->GetName() + ".";
     SendCards(target, *cards);
@@ -1415,6 +2056,7 @@ bool AddPick(Player* target, bool stat, uint32 count, std::string& result)
         cards->statPicks += count;
     else
         cards->abilityPicks += count;
+    // (`.wc deal talent|ultimate` pass through AddKindPick below.)
     DealNext(target, *cards);
     SendOffer(target, *cards);
     SendState(target, *cards);
@@ -1448,22 +2090,20 @@ bool ResetCards(Player* target, std::string& result)
         return false;
     }
     for (auto const& itr : cards->abilities)
-    {
-        AbilityTemplate const* ability = FindAbility(itr.first);
-        uint32 guard = 0;
-        for (uint32 spell = ability ? ability->firstSpell : 0; spell && guard < 32; spell = NextRank(spell), ++guard)
-            if (target->HasSpell(spell))
-                target->RemoveSpell(spell, false, false);
-    }
+        if (AbilityTemplate const* ability = FindAbility(itr.first))
+            ForgetCard(target, *ability);
     cards->abilities.clear();
     cards->stats.clear();
     cards->statCards.clear();
     cards->banished.clear();
     ApplyStats(target, *cards);
+    ApplySets(target, *cards);
 
     uint32 level = target->GetLevel();
     cards->abilityPicks = level > 1 ? level - 1 : 0;
     cards->statPicks = level / sSettings.statInterval;
+    cards->talentPicks = level >= 10 ? level - 9 : 0;
+    cards->ultimatePicks = (level >= 20) + (level >= 40) + (level >= 60);
     cards->rerolls = sSettings.rerollsAtStart + level / sSettings.rerollEvery;
     cards->banishes = sSettings.banishesAtStart + level / sSettings.banishEvery;
     cards->offer.clear();
@@ -1484,8 +2124,9 @@ std::string Describe(Player* target)
         statCount += itr.second;
     std::ostringstream out;
     out << target->GetName() << ": " << cards->abilities.size() << " ability cards, " << statCount << " stat cards, "
-        << cards->banished.size() << " banished. Waiting: " << cards->abilityPicks << " ability / " << cards->statPicks
-        << " stat picks. Rerolls " << cards->rerolls << ", banishes " << cards->banishes << ".";
+        << cards->banished.size() << " banished. Waiting: " << cards->abilityPicks << " ability / " << cards->talentPicks << " talent / "
+        << cards->ultimatePicks << " ultimate / " << cards->statPicks << " stat picks. Rerolls " << cards->rerolls << ", banishes "
+        << cards->banishes << ".";
     return out.str();
 }
 
@@ -1695,9 +2336,34 @@ bool SetSetting(std::string const& key, std::string const& value, std::string& r
             ? "Both factions' cities are friendly to everyone (from each player's next login)."
             : "Factions are enemies again (from each player's next login).";
     }
+    else if (key == "talents")
+    {
+        sSettings.talentCards = number != 0.0;
+        saved = sSettings.talentCards ? "1" : "0";
+        result = sSettings.talentCards ? "Talent cards are dealt from level 10." : "No more talent cards: their picks become stat picks.";
+    }
+    else if (key == "revive")
+    {
+        sSettings.friendRevive = number != 0.0;
+        saved = sSettings.friendRevive ? "1" : "0";
+        result = sSettings.friendRevive ? "Friends can revive each other." : "Friend revive is off: death works as in the classic game.";
+    }
+    else if (key == "scaling")
+    {
+        sSettings.instanceScaling = number != 0.0;
+        saved = sSettings.instanceScaling ? "1" : "0";
+        result = sSettings.instanceScaling ? "Dungeons scale to the size of your group." : "Dungeons are their classic size again.";
+    }
+    else if (key == "difficulty")
+    {
+        sSettings.difficulty = std::max<uint32>(50, std::min<uint32>(uint32(number), 200));
+        saved = std::to_string(sSettings.difficulty);
+        result = "Dungeon creatures now have " + saved + "% health and damage.";
+    }
     else
     {
-        result = "Unknown setting. Settings: xprate (0.5-10), cards (3-6), statevery (1-20), curse (0-100), friendly (0/1).";
+        result = "Unknown setting. Settings: xprate (0.5-10), cards (3-6), statevery (1-20), curse (0-100), friendly (0/1), "
+                 "talents (0/1), revive (0/1), scaling (0/1), difficulty (50-200).";
         return false;
     }
 
@@ -1713,6 +2379,10 @@ void SendSettings(Player* player)
     Send(player, "WC~setting~statevery~" + std::to_string(sSettings.statInterval));
     Send(player, "WC~setting~curse~" + std::to_string(sSettings.curseChance));
     Send(player, std::string("WC~setting~friendly~") + (sSettings.friendlyFactions ? "1" : "0"));
+    Send(player, std::string("WC~setting~talents~") + (sSettings.talentCards ? "1" : "0"));
+    Send(player, std::string("WC~setting~revive~") + (sSettings.friendRevive ? "1" : "0"));
+    Send(player, std::string("WC~setting~scaling~") + (sSettings.instanceScaling ? "1" : "0"));
+    Send(player, "WC~setting~difficulty~" + std::to_string(sSettings.difficulty));
     Send(player, "WC~settings~end");
 }
 

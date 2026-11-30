@@ -24,8 +24,8 @@
 #include <vector>
 
 static char const* const WildCardsHelp =
-    "Wild Cards: .wc open | pick <n> | reroll | banish <n> | skip | sync. "
-    "Host: .wc [@Name] info | give <card or spell id> | take <card or spell id> | deal ability|stat [n] | stat <id> <percent> | stats | reset "
+    "Wild Cards: .wc open | pick <n> | reroll | banish <n> | skip | sync | book | reader | unlearn <card> | revive <name>. "
+    "Host: .wc [@Name] info | give <card or spell id> | take <card or spell id> | deal ability|talent|ultimate|stat [n] | stat <id> <percent> | stats | reset "
     "(acts on @Name, your target, or yourself); .wc gm list|players|log; .wc settings; .wc set <setting> <value> (host only).";
 
 bool ChatHandler::HandleWildCardsCommand(char* args)
@@ -88,6 +88,33 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
     }
     if (sub == "skip")
         return report(WildCards::Skip(player, error));
+    if (sub == "book")
+    {
+        WildCards::SendBook(player);
+        return true;
+    }
+    if (sub == "reader")
+        return report(WildCards::ShowReader(player, error));
+    if (sub == "unlearn")
+    {
+        uint32 cardId = 0;
+        if (!ExtractUInt32(&args, cardId))
+        {
+            error = "Unlearn which card? .wc unlearn <card id>";
+            return report(false);
+        }
+        return report(WildCards::Unlearn(player, cardId, error));
+    }
+    if (sub == "revive")
+    {
+        char* name = ExtractLiteralArg(&args);
+        if (!name)
+        {
+            error = "Revive whom? .wc revive <name>";
+            return report(false);
+        }
+        return report(WildCards::Revive(player, name, error));
+    }
 
     // ---- Host / GM tools ---------------------------------------------------
     if (m_session->GetSecurity() < SEC_GAMEMASTER)
@@ -145,7 +172,7 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
         char* value = ExtractLiteralArg(&args);
         std::string result;
         if (!key || !value)
-            result = "Usage: .wc set <xprate|cards|statevery|curse|friendly> <value>";
+            result = "Usage: .wc set <xprate|cards|statevery|curse|friendly|talents|revive|scaling|difficulty> <value>";
         else if (WildCards::SetSetting(key, value, result))
             WildCards::SendSettings(player);
         SendSysMessage(result.c_str());
@@ -181,10 +208,11 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
         char* kind = ExtractLiteralArg(&args);
         uint32 count = 1;
         ExtractOptUInt32(&args, count, 1);
-        if (!kind || (strcmp(kind, "ability") != 0 && strcmp(kind, "stat") != 0))
-            result = "Usage: .wc deal ability|stat [count]";
+        std::string what = kind ? kind : "";
+        if (what != "ability" && what != "stat" && what != "talent" && what != "ultimate")
+            result = "Usage: .wc deal ability|talent|ultimate|stat [count]";
         else
-            ok = WildCards::AddPick(target, strcmp(kind, "stat") == 0, count, result);
+            ok = WildCards::AddKindPick(target, what, count, result);
     }
     else if (sub == "stat")
     {

@@ -97,6 +97,10 @@ class Creature : public Unit
 
         // Fonctions utilisees par les links, et appelle CreatureAI.
         void OnEnterCombat(Unit* pAttacker, bool notInCombat = false) override;
+
+        // Wild Cards: the dungeon scaling percents applied to health and damage.
+        float m_wildCardsHealthPct = 0.0f;
+        float m_wildCardsDamagePct = 0.0f;
         void OnLeaveCombat() override;
         void RemoveAurasAtReset();
 
