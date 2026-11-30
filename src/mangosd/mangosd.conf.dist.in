@@ -3393,6 +3393,27 @@ DynamicRespawn.PlayersMaxLevelDiff = 0
 #        Dungeons scale to the group's size; their health and damage in percent (50-200).
 #        Default:     1, 100
 #
+#    WildCards.GuardianChance
+#        1 in this many open-world creatures spawns as a Card Guardian (0: none).
+#        Default:     150
+#
+#    WildCards.ChampionMinutes
+#        A Wild Card Champion (world boss) appears every this many minutes (0: none).
+#        Default:     90
+#
+#    WildCards.AffixChance
+#        1 in this many open-world monsters has an affix: Molten, Vampiric, Swift, Shielded,
+#        Frenzied or Armored (0: none). From level 30 some have two.
+#        Default:     8
+#
+#    WildCards.TeamCards
+#        When a party member levels up, everyone else in the group gets a team card.
+#        Default:     1
+#
+#    WildCards.PartyXpBonus
+#        Percent more kill experience per extra party member (0-100).
+#        Default:     10
+#
 ###################################################################################################################
 
 WildCards.Enable = 1
@@ -3411,3 +3432,8 @@ WildCards.TalentCards = 1
 WildCards.FriendRevive = 1
 WildCards.InstanceScaling = 1
 WildCards.Difficulty = 100
+WildCards.GuardianChance = 150
+WildCards.ChampionMinutes = 90
+WildCards.AffixChance = 8
+WildCards.TeamCards = 1
+WildCards.PartyXpBonus = 10

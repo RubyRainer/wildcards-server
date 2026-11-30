@@ -149,6 +149,7 @@ namespace MaNGOS
                 xp_gain *= 0.75f;
 
             xp_gain *= pCreature->GetCreatureInfo()->xp_multiplier;
+            xp_gain *= pCreature->m_wildCardsXpMult;     // Wild Cards: affixed creatures
             xp_gain *= pCreature->GetXPModifierDueToDamageOrigin();
             xp_gain *= sWorld.getConfig(CONFIG_FLOAT_RATE_XP_KILL);
 

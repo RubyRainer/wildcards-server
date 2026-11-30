@@ -20,6 +20,7 @@
  */
 
 #include "Common.h"
+#include "WildCards.h"
 #include "SharedDefines.h"
 #include "WorldPacket.h"
 #include "CharacterDatabaseCache.h"
@@ -308,7 +309,12 @@ void Spell::EffectSchoolDMG(SpellEffectIndex effect_idx)
     if (unitTarget && unitTarget->IsAlive())
     {
         if (damage >= 0)
+        {
+            // Wild Cards: elemental combo cards hit harder against the right target.
+            if (float combo = WildCards::ComboMultiplier(unitTarget, m_spellInfo->Id))
+                damage = int32(damage * combo);
             m_damage += damage;
+        }
     }
 }
 
@@ -2821,6 +2827,10 @@ void Spell::EffectSummonGuardian(SpellEffectIndex effIdx)
                 level = engiLevel / 5;
         }
     }
+
+    // Wild Cards: a Wild Card summon fights at its caster's level.
+    if (uint32 wildLevel = WildCards::SummonLevel(m_casterUnit, m_spellInfo->Id))
+        level = wildLevel;
 
     // select center of summon position
     float centerX = m_targets.m_destX;

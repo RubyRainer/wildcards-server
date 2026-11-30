@@ -13234,6 +13234,9 @@ void Player::RewardQuest(Quest const* pQuest, uint32 reward, WorldObject* questE
     if (announce)
         SendQuestReward(pQuest, xp);
 
+    // Wild Cards: card quests, zone finales and bounties give card picks.
+    WildCards::OnQuestRewarded(this, questId);
+
     bool handled = false;
 
     switch (questEnder->GetTypeId())

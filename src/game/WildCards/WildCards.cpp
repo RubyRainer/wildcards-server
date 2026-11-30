@@ -22,6 +22,7 @@
 #include "Chat.h"
 #include "Database/DatabaseEnv.h"
 #include "SpellMgr.h"
+#include "SpellAuras.h"
 #include "ObjectMgr.h"
 #include "World.h"
 #include "Log.h"
@@ -40,6 +41,8 @@
 #include "LootMgr.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -65,7 +68,12 @@ enum OfferKind : uint8
     OFFER_STAT     = 2,
     OFFER_TALENT   = 3,     // talents from every class's trees (levels 10 and up)
     OFFER_ULTIMATE = 4,     // the strongest abilities and talents (levels 20, 40, 60); options are ability or talent cards
+    OFFER_TEAM     = 5,     // a party member levelled up: three Common or Rare ability cards
+    OFFER_PACK_COMMON = 6,  // a Sealed Card Pack opened: four ability cards, at least one of its rarity
+    OFFER_PACK_RARE   = 7,
+    OFFER_PACK_EPIC   = 8,
 };
+static uint8 const PACK_TIERS = 3;
 
 // Talent cards get card ids past the pool's: TALENT_CARD_BASE + Talent.dbc id.
 static uint32 const TALENT_CARD_BASE = 100000;
@@ -197,6 +205,9 @@ struct Settings
     bool   heroMode        = true;      // no classes: every character is a Hero (a warrior underneath)
     uint32 guardianChance  = 150;       // 1 in this many open-world creatures is a Card Guardian (0: none)
     uint32 championMinutes = 90;        // a Wild Card Champion every this many minutes (0: none)
+    bool   teamCards       = true;      // a party member's level up deals the rest of the group a team card
+    uint32 partyXpBonus    = 10;        // percent more kill XP per extra party member
+    uint32 affixChance     = 8;         // 1 in this many open-world creatures has an affix (0: none)
 };
 
 static Settings sSettings;
@@ -206,6 +217,23 @@ static std::unordered_map<uint32, uint32> sCardBySpell;      // any rank -> card
 static std::unordered_map<uint32, std::vector<uint32>> sTalentRanks;    // talent card id -> its rank spells
 // Evolutions: an evolved card (kind 4) -> the two cards it fuses (any rank).
 static std::unordered_map<uint32, std::pair<uint32, uint32>> sEvolutions;
+
+// Quests that give card picks (wildcards_quest_pick): Card Courier chains,
+// zone finales (the end of a zone's big story) and bounties (every third one).
+enum QuestPickKind : uint8
+{
+    QUEST_PICK_FINALE  = 0,
+    QUEST_PICK_COURIER = 1,
+    QUEST_PICK_BOUNTY  = 2,
+};
+struct QuestPick
+{
+    uint8 kind    = QUEST_PICK_FINALE;
+    uint8 ability = 0;
+    uint8 stat    = 0;
+    uint8 talent  = 0;
+};
+static std::unordered_map<uint32, QuestPick> sQuestPicks;
 static uint8 const KIND_CUSTOM = 2;
 static uint8 const KIND_EVOLUTION = 4;
 
@@ -236,6 +264,9 @@ struct PlayerCards
     uint32 statPicks    = 0;
     uint32 talentPicks  = 0;
     uint32 ultimatePicks = 0;
+    uint32 teamPicks    = 0;
+    uint32 packPicks[PACK_TIERS] = {};          // Sealed Card Packs opened, by tier, offers still to deal
+    uint32 bounties     = 0;                    // bounty board quests turned in
     uint32 respecs      = 0;
     uint32 rerolls      = 0;
     uint32 banishes     = 0;
@@ -621,8 +652,11 @@ static void SendState(Player* player, PlayerCards const& cards)
     uint32 bankMax = player->GetLevel() >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL)
         ? std::max<uint32>(sObjectMgr.GetXPForLevel(player->GetLevel() - 1), 1) : 0;
     std::ostringstream line;
+    uint32 other = cards.talentPicks + cards.ultimatePicks + cards.teamPicks;
+    for (uint32 packs : cards.packPicks)
+        other += packs;
     line << "WC~state~" << cards.abilityPicks << "~" << cards.statPicks << "~" << cards.rerolls << "~"
-         << cards.banishes << "~" << uint32(cards.offerKind) << "~" << cards.xpBank << "~" << bankMax;
+         << cards.banishes << "~" << uint32(cards.offerKind) << "~" << cards.xpBank << "~" << bankMax << "~" << other;
     Send(player, line.str());
 }
 
@@ -666,8 +700,9 @@ static void SendOffer(Player* player, PlayerCards const& cards)
         return;
     }
     std::ostringstream head;
-    char const* kinds[] = { "", "a", "s", "t", "u" };
-    head << "WC~offer~" << kinds[std::min<uint8>(cards.offerKind, OFFER_ULTIMATE)] << "~" << cards.offer.size() << "~" << SkipGold(player);
+    // a ability, s stat, t talent, u ultimate, m team, c/r/e Common, Rare and Epic pack
+    char const* kinds[] = { "", "a", "s", "t", "u", "m", "c", "r", "e" };
+    head << "WC~offer~" << kinds[std::min<uint8>(cards.offerKind, OFFER_PACK_EPIC)] << "~" << cards.offer.size() << "~" << SkipGold(player);
     Send(player, head.str());
     for (uint32 i = 0; i < cards.offer.size(); ++i)
         Send(player, OptionLine(player, i + 1, cards.offer[i]));
@@ -966,6 +1001,69 @@ static bool DealAbilityOffer(Player const* player, PlayerCards& cards)
     return !cards.offer.empty();
 }
 
+// Team cards: a party member levelled up. Three Common or Rare ability cards.
+static bool DealTeamOffer(Player const* player, PlayerCards& cards)
+{
+    std::vector<Candidate> fresh, rankUps, pool;
+    AbilityCandidates(player, cards, {}, fresh, rankUps);
+    for (std::vector<Candidate> const* list : { &fresh, &rankUps })
+        for (Candidate const& candidate : *list)
+            if (AbilityTemplate const* ability = FindAbility(candidate.cardId))
+                if (ability->rarity <= RARITY_RARE && ability->kind != KIND_EVOLUTION)
+                    pool.push_back(candidate);
+    cards.offer.clear();
+    FillOffer(cards, pool, 3);
+    cards.offerKind = cards.offer.empty() ? OFFER_NONE : OFFER_TEAM;
+    return !cards.offer.empty();
+}
+
+// Sealed Card Packs: four ability cards, at least one of the pack's rarity
+// (or the rarest left, when nothing that rare is).
+static bool DealPackOffer(Player const* player, PlayerCards& cards, uint8 tier)
+{
+    std::vector<Candidate> fresh, rankUps;
+    AbilityCandidates(player, cards, {}, fresh, rankUps);
+    std::vector<Candidate> pool = fresh;
+    pool.insert(pool.end(), rankUps.begin(), rankUps.end());
+    cards.offer.clear();
+    if (pool.empty())
+    {
+        cards.offerKind = OFFER_NONE;
+        return false;
+    }
+    if (tier > RARITY_COMMON)
+    {
+        uint8 rarest = RARITY_COMMON;
+        for (Candidate const& candidate : pool)
+            if (AbilityTemplate const* ability = FindAbility(candidate.cardId))
+                rarest = std::max(rarest, ability->rarity);
+        uint8 floor = std::min(tier, rarest);
+        // The guaranteed card, weighted only by the card's own weight: in a
+        // pack, a rare card isn't rarer than another rare card.
+        std::vector<Candidate> top;
+        std::vector<size_t> where;
+        for (size_t i = 0; i < pool.size(); ++i)
+            if (AbilityTemplate const* ability = FindAbility(pool[i].cardId))
+                if (ability->rarity >= floor)
+                {
+                    Candidate candidate = pool[i];
+                    candidate.weight = std::max(ability->weight, 1.0f);
+                    top.push_back(candidate);
+                    where.push_back(i);
+                }
+        std::vector<bool> taken(top.size(), false);
+        int index = PickWeighted(top, taken);
+        if (index >= 0)
+        {
+            cards.offer.push_back(AbilityOption(top[index]));
+            pool.erase(pool.begin() + where[index]);
+        }
+    }
+    FillOffer(cards, pool, std::max<uint32>(1, sSettings.cardsPerOffer));
+    cards.offerKind = uint8(OFFER_PACK_COMMON + tier);
+    return true;
+}
+
 static Option StatOption(uint32 level, std::set<uint8>& used)
 {
     std::vector<StatTemplate const*> choices;
@@ -1039,6 +1137,21 @@ static void DealNext(Player* player, PlayerCards& cards)
         --cards.talentPicks;
         ++cards.statPicks;
     }
+    while (cards.teamPicks > 0)
+    {
+        if (DealTeamOffer(player, cards))
+            return;
+        --cards.teamPicks;          // nothing Common or Rare left to learn
+        ++cards.statPicks;
+    }
+    for (uint8 tier = 0; tier < PACK_TIERS; ++tier)
+        while (cards.packPicks[tier] > 0)
+        {
+            if (DealPackOffer(player, cards, tier))
+                return;
+            --cards.packPicks[tier];
+            ++cards.statPicks;
+        }
     if (cards.statPicks > 0)
         DealStatOffer(player, cards);
 }
@@ -1053,6 +1166,10 @@ static void FinishPick(Player* player, PlayerCards& cards, uint8 kind)
         --cards.talentPicks;
     else if (kind == OFFER_ULTIMATE && cards.ultimatePicks > 0)
         --cards.ultimatePicks;
+    else if (kind == OFFER_TEAM && cards.teamPicks > 0)
+        --cards.teamPicks;
+    else if (kind >= OFFER_PACK_COMMON && kind <= OFFER_PACK_EPIC && cards.packPicks[kind - OFFER_PACK_COMMON] > 0)
+        --cards.packPicks[kind - OFFER_PACK_COMMON];
     cards.offer.clear();
     cards.offerKind = OFFER_NONE;
     DealNext(player, cards);
@@ -1151,12 +1268,30 @@ void LoadFromDB()
     sSettings.heroMode        = sConfig.GetBoolDefault("WildCards.HeroMode", true);
     sSettings.guardianChance  = std::max<int32>(sConfig.GetIntDefault("WildCards.GuardianChance", 150), 0);
     sSettings.championMinutes = std::max<int32>(sConfig.GetIntDefault("WildCards.ChampionMinutes", 90), 0);
+    sSettings.teamCards       = sConfig.GetBoolDefault("WildCards.TeamCards", true);
+    sSettings.partyXpBonus    = std::min<uint32>(std::max<int32>(sConfig.GetIntDefault("WildCards.PartyXpBonus", 10), 0), 100);
+    sSettings.affixChance     = std::max<int32>(sConfig.GetIntDefault("WildCards.AffixChance", 8), 0);
 
     sAbilities.clear();
     sAbilityByCard.clear();
     sCardBySpell.clear();
     sTalentRanks.clear();
     sEvolutions.clear();
+    sQuestPicks.clear();
+
+    if (std::unique_ptr<QueryResult> picks = WorldDatabase.Query(
+            "SELECT `quest_id`, `kind`, `ability`, `stat`, `talent` FROM `wildcards_quest_pick`"))
+    {
+        do
+        {
+            Field* f = picks->Fetch();
+            QuestPick& pick = sQuestPicks[f[0].GetUInt32()];
+            pick.kind = f[1].GetUInt8();
+            pick.ability = f[2].GetUInt8();
+            pick.stat = f[3].GetUInt8();
+            pick.talent = f[4].GetUInt8();
+        } while (picks->NextRow());
+    }
 
     std::unique_ptr<QueryResult> result = WorldDatabase.Query(
         "SELECT `card_id`, `spell_id`, `class_id`, `kind`, `rarity`, `weight`, `class_only` "
@@ -1479,7 +1614,7 @@ void OnLogin(Player* player)
 
     if (std::unique_ptr<QueryResult> state = CharacterDatabase.PQuery(
             "SELECT `ability_picks`, `stat_picks`, `rerolls`, `banishes`, `xp_bank`, `bonus_picks`, `offer_kind`, `offer`, "
-            "`talent_picks`, `ultimate_picks`, `respecs` "
+            "`talent_picks`, `ultimate_picks`, `respecs`, `team_picks`, `pack_common`, `pack_rare`, `pack_epic`, `bounties` "
             "FROM `character_wildcards_state` WHERE `guid` = %u", guid))
     {
         Field* f = state->Fetch();
@@ -1494,6 +1629,10 @@ void OnLogin(Player* player)
         cards->talentPicks = f[8].GetUInt32();
         cards->ultimatePicks = f[9].GetUInt32();
         cards->respecs = f[10].GetUInt32();
+        cards->teamPicks = f[11].GetUInt32();
+        for (uint8 tier = 0; tier < PACK_TIERS; ++tier)
+            cards->packPicks[tier] = f[12 + tier].GetUInt32();
+        cards->bounties = f[15].GetUInt32();
         if (cards->offer.empty())
             cards->offerKind = OFFER_NONE;
     }
@@ -1645,10 +1784,13 @@ void OnSave(Player* player)
     }
 
     CharacterDatabase.PExecute(
-        "REPLACE INTO `character_wildcards_state` (`guid`, `ability_picks`, `stat_picks`, `talent_picks`, `ultimate_picks`, `rerolls`, `banishes`, "
-        "`xp_bank`, `bonus_picks`, `respecs`, `offer_kind`, `offer`) VALUES (%u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, '%s')",
-        guid, cards->abilityPicks, cards->statPicks, cards->talentPicks, cards->ultimatePicks, cards->rerolls, cards->banishes,
-        cards->xpBank, cards->bonusPicks, cards->respecs, uint32(cards->offerKind), SerializeOffer(*cards).c_str());
+        "REPLACE INTO `character_wildcards_state` (`guid`, `ability_picks`, `stat_picks`, `talent_picks`, `ultimate_picks`, "
+        "`team_picks`, `pack_common`, `pack_rare`, `pack_epic`, `rerolls`, `banishes`, "
+        "`xp_bank`, `bonus_picks`, `respecs`, `bounties`, `offer_kind`, `offer`) "
+        "VALUES (%u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, '%s')",
+        guid, cards->abilityPicks, cards->statPicks, cards->talentPicks, cards->ultimatePicks,
+        cards->teamPicks, cards->packPicks[0], cards->packPicks[1], cards->packPicks[2], cards->rerolls, cards->banishes,
+        cards->xpBank, cards->bonusPicks, cards->respecs, cards->bounties, uint32(cards->offerKind), SerializeOffer(*cards).c_str());
 }
 
 void DeleteCharacter(uint32 lowGuid)
@@ -1696,6 +1838,27 @@ void OnLevelChanged(Player* player, uint32 oldLevel)
     ApplyStats(player, *cards);     // level-scaled stats (magic resistance)
     if (HeroMode() && player->GetClass() == CLASS_WARRIOR)
         EnsureHeroGear(player);
+
+    // Team cards: everyone else in the group gets one per level gained.
+    if (sSettings.teamCards && newLevel > oldLevel)
+        if (Group* group = player->GetGroup())
+            for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+            {
+                Player* member = itr->getSource();
+                if (!member || member == player || !member->IsInWorld())
+                    continue;
+                PlayerCards* theirs = Cards(member);
+                if (!theirs || !theirs->loaded)
+                    continue;
+                theirs->teamPicks += newLevel - oldLevel;
+                Send(member, std::string("WC~picked~") + player->GetName() + " reached level " + std::to_string(newLevel) + ": you get a team card!");
+                if (theirs->offerKind == OFFER_NONE)
+                {
+                    DealNext(member, *theirs);
+                    SendOffer(member, *theirs);
+                }
+                SendState(member, *theirs);
+            }
     if (cards->offerKind == OFFER_NONE)
     {
         DealNext(player, *cards);
@@ -1797,6 +1960,13 @@ bool FriendlyFactions()
     return sSettings.friendlyFactions;
 }
 
+float GroupXpBonus(uint32 members)
+{
+    if (!sSettings.enabled || members < 2)
+        return 1.0f;
+    return 1.0f + float(sSettings.partyXpBonus) / 100.0f * float(std::min<uint32>(members, 10) - 1);
+}
+
 float XpMultiplier(Player const* player)
 {
     return 1.0f + StatTotal(Cards(player), 40) / 100.0f;
@@ -1839,12 +2009,106 @@ bool AddKindPick(Player* target, std::string const& kind, uint32 count, std::str
         cards->talentPicks += count;
     else if (kind == "ultimate")
         cards->ultimatePicks += count;
+    else if (kind == "team")
+        cards->teamPicks += count;
+    else if (kind == "pack")
+        cards->packPicks[0] += count;
+    else if (kind == "rarepack")
+        cards->packPicks[1] += count;
+    else if (kind == "epicpack")
+        cards->packPicks[2] += count;
     else
         return AddPick(target, kind == "stat", count, result);
     DealNext(target, *cards);
     SendOffer(target, *cards);
     SendState(target, *cards);
     result = std::string("Gave ") + target->GetName() + " " + std::to_string(count) + " " + kind + " pick(s).";
+    return true;
+}
+
+// ============================================================================
+// Card Vendors and Sealed Card Packs
+// ============================================================================
+// A Card Vendor stands beside every Card Reader and sells Common, Rare and
+// Epic Sealed Card Packs at prices that grow with the buyer's level. Packs
+// can be traded and mailed; opening one deals four ability cards, at least
+// one of the pack's rarity.
+
+static uint32 const CARD_VENDOR_ENTRY = 990002;
+static uint32 const SEALED_PACK_FIRST = 990310;     // Common, Rare, Epic
+static char const* const PackTierNames[PACK_TIERS] = { "Common", "Rare", "Epic" };
+
+static uint32 PackPrice(Player const* player, uint8 tier)
+{
+    static uint32 const Factor[PACK_TIERS] = { 2, 6, 20 };
+    return SkipGold(player) * Factor[tier] + 500 * (tier + 1);
+}
+
+static bool NearVendor(Player* player)
+{
+    return player->FindNearestCreature(CARD_VENDOR_ENTRY, 15.0f) != nullptr;
+}
+
+bool ShowVendor(Player* player, std::string& error)
+{
+    if (!Cards(player) || !Cards(player)->loaded)
+        return false;
+    if (!NearVendor(player))
+    {
+        error = "Find a Card Vendor: there is one beside the Card Reader in every capital's inn.";
+        return false;
+    }
+    Send(player, "WC~vendor~" + std::to_string(PackPrice(player, 0)) + "~" + std::to_string(PackPrice(player, 1)) + "~"
+        + std::to_string(PackPrice(player, 2)));
+    return true;
+}
+
+bool BuyPack(Player* player, uint32 tier, std::string& error)
+{
+    if (tier >= PACK_TIERS || !Cards(player) || !Cards(player)->loaded)
+        return false;
+    if (!NearVendor(player))
+    {
+        error = "Find a Card Vendor: there is one beside the Card Reader in every capital's inn.";
+        return false;
+    }
+    uint32 price = PackPrice(player, uint8(tier));
+    if (player->GetMoney() < price)
+    {
+        error = "You can't afford that pack.";
+        return false;
+    }
+    if (!player->StoreNewItemInBestSlots(SEALED_PACK_FIRST + tier, 1))
+    {
+        error = "Your bags are full.";
+        return false;
+    }
+    player->ModifyMoney(-int32(price));
+    Send(player, std::string("WC~bought~") + PackTierNames[tier]);
+    return true;
+}
+
+bool OpenCardPack(Player* player, Item* item)
+{
+    if (!sSettings.enabled || !player || !item)
+        return false;
+    uint32 entry = item->GetEntry();
+    if (entry < SEALED_PACK_FIRST || entry >= SEALED_PACK_FIRST + PACK_TIERS)
+        return false;
+    PlayerCards* cards = Cards(player);
+    if (!cards || !cards->loaded)
+        return true;
+    uint8 tier = uint8(entry - SEALED_PACK_FIRST);
+    uint32 one = 1;
+    player->DestroyItemCount(item, one, true);
+    ++cards->packPicks[tier];
+    Send(player, std::string("WC~picked~You open the ") + PackTierNames[tier] + " Sealed Card Pack...");
+    if (cards->offerKind == OFFER_NONE)
+    {
+        DealNext(player, *cards);
+        SendOffer(player, *cards);
+    }
+    SendState(player, *cards);
     return true;
 }
 
@@ -2064,6 +2328,35 @@ static void GrantPick(Player* player, char const* why, uint32 ability, uint32 st
     SendState(player, *cards);
 }
 
+void OnQuestRewarded(Player* player, uint32 questId)
+{
+    if (!sSettings.enabled || !player)
+        return;
+    auto itr = sQuestPicks.find(questId);
+    if (itr == sQuestPicks.end())
+        return;
+    PlayerCards* cards = Cards(player);
+    if (!cards || !cards->loaded)
+        return;
+    QuestPick const& pick = itr->second;
+    if (pick.kind == QUEST_PICK_BOUNTY)
+    {
+        ++cards->bounties;
+        if (cards->bounties % 3 == 0)
+            GrantPick(player, "Your third bounty: a card pick!", 1, 0, 0);
+        else
+        {
+            uint32 left = 3 - cards->bounties % 3;
+            Send(player, "WC~picked~Bounty done. " + std::to_string(left) + (left == 1 ? " more" : " more bounties") + " for a card pick.");
+            SendState(player, *cards);
+        }
+        return;
+    }
+    GrantPick(player, pick.kind == QUEST_PICK_COURIER ? "The Card Master pays in cards: a card pick!"
+                                                      : "A story's end, and a card for it: a card pick!",
+        pick.ability, pick.stat, pick.talent);
+}
+
 static bool CanBeGuardian(Creature* creature)
 {
     if (!sSettings.enabled || !sSettings.guardianChance)
@@ -2151,6 +2444,13 @@ void OnCreatureKilled(Creature* creature, Player* tap, Group* group)
             sChampion.Clear();
             sChampionUntil = 0;
         }
+    }
+    // An affixed monster: a Wild Card Pack now and then (1 in 12, 1 in 6 with two affixes).
+    if (uint32 affixes = creature->m_wildCardsAffixes & 0x3F)
+    {
+        bool two = (affixes & (affixes - 1)) != 0;
+        if (tap && tap->IsInMap(creature) && urand(1, two ? 6 : 12) == 1)
+            GivePack(tap);
     }
     if (guardian)
         for (Player* player : KillHelpers(creature, tap, group, 100.0f, false))
@@ -2395,6 +2695,225 @@ bool SummonChampion(Player* player, std::string& result)
     return !sChampion.IsEmpty();
 }
 
+// ============================================================================
+// Monster affixes
+// ============================================================================
+// About 1 in 8 open-world monsters spawns with an affix, and from level 30 a
+// quarter of those have two. Each affix is a visible aura (migration
+// 20261201100000, also in the client's spell list), so its buff icon and
+// tooltip say what it does; the addon writes the names under the target's
+// name. Affixed monsters give 50% more XP (75% with two) and more packs.
+
+enum AffixBits : uint32
+{
+    AFFIX_MOLTEN   = 0x01,
+    AFFIX_VAMPIRIC = 0x02,
+    AFFIX_SWIFT    = 0x04,
+    AFFIX_SHIELDED = 0x08,
+    AFFIX_FRENZIED = 0x10,
+    AFFIX_ARMORED  = 0x20,
+};
+
+enum AffixSpells : uint32
+{
+    SPELL_AFFIX_MOLTEN   = 60301,   // burns attackers (damage shield)
+    SPELL_AFFIX_VAMPIRIC = 60302,   // marker: melee hits heal it (OnCreatureHit)
+    SPELL_AFFIX_SWIFT    = 60303,   // run and attack speed
+    SPELL_AFFIX_SHIELDED = 60304,   // marker: a shield when the fight starts and at half health
+    SPELL_AFFIX_FRENZIED = 60305,   // marker: a frenzy below 30% health
+    SPELL_AFFIX_ARMORED  = 60306,   // less damage taken, more armor
+    SPELL_AFFIX_SHIELD   = 60307,   // Shielded's absorb
+    SPELL_AFFIX_FRENZY   = 60308,   // Frenzied's frenzy
+};
+
+struct Affix
+{
+    uint32 bit;
+    uint32 spell;
+    uint32 minLevel;
+};
+
+static Affix const AffixList[] =
+{
+    { AFFIX_MOLTEN,   SPELL_AFFIX_MOLTEN,    8 },
+    { AFFIX_VAMPIRIC, SPELL_AFFIX_VAMPIRIC,  5 },
+    { AFFIX_SWIFT,    SPELL_AFFIX_SWIFT,     5 },
+    { AFFIX_SHIELDED, SPELL_AFFIX_SHIELDED, 10 },
+    { AFFIX_FRENZIED, SPELL_AFFIX_FRENZIED,  5 },
+    { AFFIX_ARMORED,  SPELL_AFFIX_ARMORED,   5 },
+};
+
+static std::atomic<uint32> sAffixRolls{ 0 };      // monsters that could have had an affix, since start
+static std::atomic<uint32> sAffixed{ 0 };         // ... and did
+
+static char const* const AffixNames[] = { "molten", "vampiric", "swift", "shielded", "frenzied", "armored" };
+
+static bool CanHaveAffix(Creature* creature)
+{
+    if (!sSettings.enabled || !sSettings.affixChance)
+        return false;
+    if (creature->GetMapId() != 0 && creature->GetMapId() != 1)
+        return false;
+    if (creature->IsPet() || creature->IsTemporarySummon() || creature->GetCharmerOrOwnerGuid())
+        return false;
+    CreatureInfo const* info = creature->GetCreatureInfo();
+    if (!info || info->rank > 1 || info->npc_flags || creature->IsCivilian() || creature->GetLevel() < 5)
+        return false;
+    if (info->type == CREATURE_TYPE_CRITTER || info->type == CREATURE_TYPE_NOT_SPECIFIED || info->type == CREATURE_TYPE_TOTEM)
+        return false;
+    return creature->IsHostileToPlayers() || creature->IsNeutralToAll();
+}
+
+static void RollAffixes(Creature* creature)
+{
+    // A respawn starts clean: auras are gone, and the roll is new.
+    if (creature->m_wildCardsAffixes)
+        creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_AURAS_VISIBLE);
+    creature->m_wildCardsAffixes = 0;
+    creature->m_wildCardsXpMult = 1.0f;
+    creature->m_wildCardsEnraged = false;
+    if (!CanHaveAffix(creature))
+        return;
+    ++sAffixRolls;
+    if (urand(1, sSettings.affixChance) != 1)
+        return;
+    ++sAffixed;
+    {
+        std::lock_guard<std::mutex> lock(sWorldLock);
+        if (sGuardians.count(creature->GetObjectGuid()))
+            return;                     // a Card Guardian is special enough
+    }
+
+    std::vector<Affix const*> choices;
+    for (Affix const& affix : AffixList)
+        if (creature->GetLevel() >= affix.minLevel)
+            choices.push_back(&affix);
+    uint32 count = (creature->GetLevel() >= 30 && urand(1, 4) == 1) ? 2 : 1;
+    for (uint32 i = 0; i < count && !choices.empty(); ++i)
+    {
+        size_t index = urand(0, choices.size() - 1);
+        Affix const* affix = choices[index];
+        choices.erase(choices.begin() + index);
+        creature->m_wildCardsAffixes |= affix->bit;
+        creature->CastSpell(creature, affix->spell, true);
+    }
+    creature->m_wildCardsXpMult = count > 1 ? 1.75f : 1.5f;
+    creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_AURAS_VISIBLE);   // enemies' buffs show only with this (as Detect Magic sets)
+}
+
+bool ForceAffix(Creature* creature, std::string const& name, std::string& result)
+{
+    std::string wanted = name;
+    std::transform(wanted.begin(), wanted.end(), wanted.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    while (!wanted.empty() && wanted.back() == ' ')
+        wanted.pop_back();
+    if (wanted.empty())
+    {
+        result = std::to_string(sAffixed.load()) + " of " + std::to_string(sAffixRolls.load())
+            + " monsters spawned since the server started have an affix (1 in " + std::to_string(sSettings.affixChance) + ").";
+        return true;
+    }
+    if (!creature || !creature->IsAlive() || creature->IsPet())
+    {
+        result = "Target a monster first.";
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(AffixList) / sizeof(AffixList[0]); ++i)
+        if (wanted == AffixNames[i])
+        {
+            Affix const& affix = AffixList[i];
+            if (!(creature->m_wildCardsAffixes & affix.bit))
+            {
+                creature->m_wildCardsAffixes |= affix.bit;
+                creature->CastSpell(creature, affix.spell, true);
+                uint32 count = 0;
+                for (Affix const& other : AffixList)
+                    count += (creature->m_wildCardsAffixes & other.bit) ? 1 : 0;
+                creature->m_wildCardsXpMult = count > 1 ? 1.75f : 1.5f;
+                creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_AURAS_VISIBLE);
+            }
+            result = std::string(creature->GetName()) + " is now " + AffixNames[i] + ".";
+            return true;
+        }
+    result = "Affixes: molten, vampiric, swift, shielded, frenzied, armored.";
+    return false;
+}
+
+void OnCreatureHit(Creature* attacker, uint32 damage)
+{
+    if (!(attacker->m_wildCardsAffixes & AFFIX_VAMPIRIC) || !damage)
+        return;
+    attacker->ModifyHealth(int32(std::max<uint32>(damage * 3 / 10, 1)));
+}
+
+void OnCreatureDamaged(Creature* victim)
+{
+    uint32 affixes = victim->m_wildCardsAffixes;
+    if (!affixes || !victim->IsAlive())
+        return;
+    float health = victim->GetHealthPercent();
+    if ((affixes & AFFIX_FRENZIED) && !victim->m_wildCardsEnraged && health < 30.0f)
+    {
+        victim->m_wildCardsEnraged = true;
+        victim->CastSpell(victim, SPELL_AFFIX_FRENZY, true);
+        victim->MonsterTextEmote("%s flies into a frenzy!", nullptr);
+    }
+    // The second shield, at half health (the first came when the fight began).
+    if ((affixes & AFFIX_SHIELDED) && health < 50.0f && !(victim->m_wildCardsAffixes & 0x80000000))
+    {
+        victim->m_wildCardsAffixes |= 0x80000000;
+        victim->CastSpell(victim, SPELL_AFFIX_SHIELD, true);
+    }
+}
+
+// ============================================================================
+// Wild Card abilities: elemental combos and summons
+// ============================================================================
+
+enum ComboSpells : uint32
+{
+    SPELL_SHATTER_LANCE  = 60226,   // double damage to frozen or rooted targets
+    SPELL_IGNITE_BURST   = 60227,   // +75% against a target taking fire damage over time
+    SPELL_OVERLOAD       = 60228,   // +75%: nature damage over time (poisons, stings)
+    SPELL_SHADOW_REND    = 60229,   // +75%: shadow damage over time
+    SPELL_ARCANE_RUPTURE = 60230,   // +75%: arcane damage over time (Moonfire)
+};
+
+static bool HasDamageOverTime(Unit const* target, uint32 school)
+{
+    for (Aura const* aura : target->GetAurasByType(SPELL_AURA_PERIODIC_DAMAGE))
+        if (aura->GetSpellProto() && aura->GetSpellProto()->School == school)
+            return true;
+    return false;
+}
+
+float ComboMultiplier(Unit const* target, uint32 spellId)
+{
+    if (!sSettings.enabled || !target || spellId < SPELL_SHATTER_LANCE || spellId > SPELL_ARCANE_RUPTURE)
+        return 0.0f;
+    switch (spellId)
+    {
+        case SPELL_SHATTER_LANCE:
+            return (target->IsFrozen() || target->HasAuraType(SPELL_AURA_MOD_ROOT)) ? 2.0f : 0.0f;
+        case SPELL_IGNITE_BURST:
+            return HasDamageOverTime(target, SPELL_SCHOOL_FIRE) ? 1.75f : 0.0f;
+        case SPELL_OVERLOAD:
+            return HasDamageOverTime(target, SPELL_SCHOOL_NATURE) ? 1.75f : 0.0f;
+        case SPELL_SHADOW_REND:
+            return HasDamageOverTime(target, SPELL_SCHOOL_SHADOW) ? 1.75f : 0.0f;
+        case SPELL_ARCANE_RUPTURE:
+            return HasDamageOverTime(target, SPELL_SCHOOL_ARCANE) ? 1.75f : 0.0f;
+    }
+    return 0.0f;
+}
+
+uint32 SummonLevel(Unit const* caster, uint32 spellId)
+{
+    if (!sSettings.enabled || !caster || !caster->IsPlayer() || spellId < 60200 || spellId >= 60300)
+        return 0;
+    return caster->GetLevel();
+}
+
 void OnCreatureCreated(Creature* creature)
 {
     // A respawn's SelectLevel set the base values again: take the old
@@ -2410,11 +2929,25 @@ void OnCreatureCreated(Creature* creature)
     creature->m_wildCardsDamagePct = 0.0f;
     ScaleCreature(creature);
     RollGuardian(creature);
+    RollAffixes(creature);
 }
 
 void OnCreatureCombat(Creature* creature)
 {
     ScaleCreature(creature);
+    if (creature->m_wildCardsAffixes & AFFIX_SHIELDED)
+    {
+        // A fresh fight: a shield now, and the half-health one may come again.
+        creature->m_wildCardsAffixes &= ~0x80000000u;
+        creature->m_wildCardsEnraged = false;
+        creature->RemoveAurasDueToSpell(SPELL_AFFIX_FRENZY);
+        creature->CastSpell(creature, SPELL_AFFIX_SHIELD, true);
+    }
+    else if (creature->m_wildCardsAffixes & AFFIX_FRENZIED)
+    {
+        creature->m_wildCardsEnraged = false;
+        creature->RemoveAurasDueToSpell(SPELL_AFFIX_FRENZY);
+    }
 }
 
 // ============================================================================
@@ -2557,6 +3090,10 @@ bool Reroll(Player* player, std::string& error)
         dealt = DealTalentOffer(player, *cards);
     else if (cards->offerKind == OFFER_ULTIMATE)
         dealt = DealUltimateOffer(player, *cards);
+    else if (cards->offerKind == OFFER_TEAM)
+        dealt = DealTeamOffer(player, *cards);
+    else if (cards->offerKind >= OFFER_PACK_COMMON && cards->offerKind <= OFFER_PACK_EPIC)
+        dealt = DealPackOffer(player, *cards, cards->offerKind - OFFER_PACK_COMMON);
     if (!dealt)
         DealStatOffer(player, *cards);
     SendOffer(player, *cards);
@@ -3061,6 +3598,24 @@ bool SetSetting(std::string const& key, std::string const& value, std::string& r
         saved = sSettings.instanceScaling ? "1" : "0";
         result = sSettings.instanceScaling ? "Dungeons scale to the size of your group." : "Dungeons are their classic size again.";
     }
+    else if (key == "team")
+    {
+        sSettings.teamCards = number != 0.0;
+        saved = sSettings.teamCards ? "1" : "0";
+        result = sSettings.teamCards ? "A party member's level up deals the rest of the group a team card." : "No more team cards.";
+    }
+    else if (key == "partyxp")
+    {
+        sSettings.partyXpBonus = std::min<uint32>(uint32(std::max(0.0, number)), 100);
+        saved = std::to_string(sSettings.partyXpBonus);
+        result = "Groups get " + saved + "% more kill experience per extra member.";
+    }
+    else if (key == "affixes")
+    {
+        sSettings.affixChance = std::min<uint32>(uint32(std::max(0.0, number)), 1000);
+        saved = std::to_string(sSettings.affixChance);
+        result = sSettings.affixChance ? "1 in " + saved + " creatures out in the world has an affix (from their next spawn)." : "No more affixes (from each creature's next spawn).";
+    }
     else if (key == "difficulty")
     {
         sSettings.difficulty = std::max<uint32>(50, std::min<uint32>(uint32(number), 200));
@@ -3070,7 +3625,8 @@ bool SetSetting(std::string const& key, std::string const& value, std::string& r
     else
     {
         result = "Unknown setting. Settings: xprate (0.5-10), cards (3-6), statevery (1-20), curse (0-100), friendly (0/1), "
-                 "talents (0/1), revive (0/1), scaling (0/1), difficulty (50-200).";
+                 "talents (0/1), revive (0/1), scaling (0/1), difficulty (50-200), team (0/1), partyxp (0-100), affixes (0-1000), "
+                 "guardians (0-10000), champions (0-1440), hero (0/1).";
         return false;
     }
 
@@ -3093,6 +3649,9 @@ void SendSettings(Player* player)
     Send(player, std::string("WC~setting~revive~") + (sSettings.friendRevive ? "1" : "0"));
     Send(player, std::string("WC~setting~scaling~") + (sSettings.instanceScaling ? "1" : "0"));
     Send(player, "WC~setting~difficulty~" + std::to_string(sSettings.difficulty));
+    Send(player, std::string("WC~setting~team~") + (sSettings.teamCards ? "1" : "0"));
+    Send(player, "WC~setting~partyxp~" + std::to_string(sSettings.partyXpBonus));
+    Send(player, "WC~setting~affixes~" + std::to_string(sSettings.affixChance));
     Send(player, "WC~settings~end");
 }
 

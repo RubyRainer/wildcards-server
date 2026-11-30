@@ -101,6 +101,10 @@ class Creature : public Unit
         // Wild Cards: the dungeon scaling percents applied to health and damage.
         float m_wildCardsHealthPct = 0.0f;
         float m_wildCardsDamagePct = 0.0f;
+        // Wild Cards: affixes (a bit per affix) and the kill XP they're worth.
+        uint32 m_wildCardsAffixes = 0;
+        float m_wildCardsXpMult = 1.0f;
+        bool m_wildCardsEnraged = false;
         void OnLeaveCombat() override;
         void RemoveAurasAtReset();
 

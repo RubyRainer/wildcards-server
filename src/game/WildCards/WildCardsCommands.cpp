@@ -25,7 +25,8 @@
 
 static char const* const WildCardsHelp =
     "Wild Cards: .wc open | pick <n> | reroll | banish <n> | skip | sync | book | reader | unlearn <card> | revive <name>. "
-    "Host: .wc [@Name] info | give <card or spell id> | take <card or spell id> | deal ability|talent|ultimate|stat [n] | stat <id> <percent> | stats | reset "
+    "Host: .wc [@Name] info | give <card or spell id> | take <card or spell id> | deal ability|talent|ultimate|team|pack|rarepack|epicpack|stat [n] | stat <id> <percent> | stats | reset "
+    "| champion | affix [molten|vampiric|swift|shielded|frenzied|armored] (on your target) "
     "(acts on @Name, your target, or yourself); .wc gm list|players|log; .wc settings; .wc set <setting> <value> (host only).";
 
 bool ChatHandler::HandleWildCardsCommand(char* args)
@@ -95,6 +96,18 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
     }
     if (sub == "reader")
         return report(WildCards::ShowReader(player, error));
+    if (sub == "vendor")
+        return report(WildCards::ShowVendor(player, error));
+    if (sub == "buy")
+    {
+        uint32 tier = 0;
+        if (!ExtractUInt32(&args, tier) || tier < 1 || tier > 3)
+        {
+            error = "Buy which pack? .wc buy 1 (Common), 2 (Rare) or 3 (Epic)";
+            return report(false);
+        }
+        return report(WildCards::BuyPack(player, tier - 1, error));
+    }
     if (sub == "unlearn")
     {
         uint32 cardId = 0;
@@ -227,6 +240,8 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
         ok = WildCards::ResetCards(target, result);
     else if (sub == "champion")
         ok = WildCards::SummonChampion(player, result);
+    else if (sub == "affix")
+        ok = WildCards::ForceAffix(GetSelectedCreature(), argsText, result);
     else
         result = WildCardsHelp;
 

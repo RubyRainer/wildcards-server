@@ -38,6 +38,7 @@
 #include "LFGQueue.h"
 #include "UpdateMask.h"
 #include "Utilities/Random.h"
+#include "WildCards.h"
 
 #include <array>
 
@@ -2385,7 +2386,7 @@ void Group::RewardGroupAtKill(Unit* pVictim, Player* pPlayerTap)
         // skip in check PvP case (for speed, not used)
         bool is_raid = PvP ? false : sMapStorage.LookupEntry<MapEntry>(pVictim->GetMapId())->IsRaid() && isRaidGroup();
         bool is_dungeon = PvP ? false : sMapStorage.LookupEntry<MapEntry>(pVictim->GetMapId())->IsDungeon();
-        float group_rate = MaNGOS::XP::xp_in_group_rate(count, is_raid);
+        float group_rate = MaNGOS::XP::xp_in_group_rate(count, is_raid) * WildCards::GroupXpBonus(count);
 
         for (GroupReference* itr = GetFirstMember(); itr != nullptr; itr = itr->next())
         {

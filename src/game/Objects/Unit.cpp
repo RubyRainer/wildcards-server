@@ -838,6 +838,10 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
             if (uint32 heal = uint32(std::min(damage, health) * lifesteal))
                 ModifyHealth(int32(heal));
 
+    // Wild Cards: a Vampiric monster's melee hits heal it.
+    if (GetTypeId() == TYPEID_UNIT && pVictim != this && damage && damagetype == DIRECT_DAMAGE && IsAlive())
+        WildCards::OnCreatureHit(static_cast<Creature*>(this), std::min(damage, health));
+
     if (health <= damage && pVictim->GetInvincibilityHpThreshold() == 0)
     {
         DEBUG_FILTER_LOG(LOG_FILTER_DAMAGE, "DealDamage: victim just died");
@@ -864,6 +868,10 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
             uint32 dmg = std::min<uint32>(health - pVictim->GetInvincibilityHpThreshold(), damage);
             pVictim->ModifyHealth(-(int32)dmg);
         }
+
+        // Wild Cards: affixes that wake at a health threshold (Frenzied, Shielded).
+        if (pVictim->GetTypeId() == TYPEID_UNIT)
+            WildCards::OnCreatureDamaged(static_cast<Creature*>(pVictim));
 
         if (damagetype != DOT && damagetype != SELF_DAMAGE)
         {

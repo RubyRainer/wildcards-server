@@ -27,6 +27,7 @@ class Unit;
 class Creature;
 class GameObject;
 class Group;
+class Item;
 struct Loot;
 
 namespace WildCards
@@ -48,6 +49,7 @@ namespace WildCards
     // ---- Stat card effects the core asks about ----------------------------
     bool  HasAllPowers(Unit const* unit);               // gains rage, mana and energy whatever its class
     bool  FriendlyFactions();                           // both factions' cities, guards and flight masters serve everyone
+    float GroupXpBonus(uint32 members);                 // party kill XP: more per extra member (host option)
     float XpMultiplier(Player const* player);           // Experience Gain cards
     float GoldMultiplier(Player const* player);         // Gold Find cards
     float LifestealFraction(Player const* player);      // Lifesteal cards (0..1)
@@ -60,11 +62,21 @@ namespace WildCards
     void OnCreatureCreated(Creature* creature);         // end of Creature::SelectLevel
     void OnCreatureCombat(Creature* creature);          // a creature starts a fight
 
+    // ---- Monster affixes --------------------------------------------------------
+    void OnCreatureHit(Creature* attacker, uint32 damage);  // a creature's melee hit landed (Vampiric)
+    void OnCreatureDamaged(Creature* victim);               // a creature took damage and lives (Frenzied, Shielded)
+    bool ForceAffix(Creature* creature, std::string const& name, std::string& result);  // .wc affix: the host gives a monster an affix
+
+    // ---- Wild Card abilities ---------------------------------------------------------
+    float  ComboMultiplier(Unit const* target, uint32 spellId);   // 0, or the damage factor of an elemental combo card
+    uint32 SummonLevel(Unit const* caster, uint32 spellId);       // 0, or the level a Wild Card summon fights at
+
     // ---- World: Card Guardians, Card Shrines, Wild Card Champions -------------
     void OnCreatureKilled(Creature* creature, Player* tap, Group* group);   // Unit::Kill
     bool OnGameObjectUse(Player* player, GameObject* object);               // true: handled (a Card Shrine)
     bool SummonChampion(Player* player, std::string& result);               // .wc champion: a world boss now
     bool FillPackLoot(uint32 itemEntry, Loot& loot, Player* player);        // a Wild Card Pack opened: gear for the opener's level
+    void OnQuestRewarded(Player* player, uint32 questId);                   // card quests, zone finales, bounties: card picks
 
     // ---- Player actions (`.wc` commands) ------------------------------------
     void Sync(Player* player);                          // resend everything to the addon
@@ -77,6 +89,9 @@ namespace WildCards
     bool ShowReader(Player* player, std::string& error);                // at a Card Reader: the price to unlearn
     bool Unlearn(Player* player, uint32 cardId, std::string& error);    // at a Card Reader: unlearn a card for gold
     bool Revive(Player* player, std::string const& name, std::string& error);  // friend revive
+    bool ShowVendor(Player* player, std::string& error);                // at a Card Vendor: the pack prices
+    bool BuyPack(Player* player, uint32 tier, std::string& error);      // at a Card Vendor: buy a Sealed Card Pack
+    bool OpenCardPack(Player* player, Item* item);                      // true: a Sealed Card Pack, opened (HandleOpenItemOpcode)
 
     // ---- Host / GM tools -------------------------------------------------
     uint32 SpellForCardName(std::string const& name);   // first rank of the card with that name (0: none)

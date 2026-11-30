@@ -20,6 +20,7 @@
  */
 
 #include "Common.h"
+#include "WildCards.h"
 #include "DBCStores.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
@@ -184,6 +185,10 @@ void WorldSession::HandleOpenItemOpcode(WorldPackets::Spell::OpenItem const& pac
 
     if (_player->IsNonMeleeSpellCasted())
         _player->InterruptNonMeleeSpells(false);
+
+    // Wild Cards: a Sealed Card Pack deals a card offer instead of loot.
+    if (WildCards::OpenCardPack(_player, pItem))
+        return;
 
     if (pItem->HasFlag(ITEM_FIELD_FLAGS, ITEM_DYNFLAG_WRAPPED))// wrapped?
     {
