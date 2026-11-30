@@ -204,6 +204,10 @@ static std::vector<AbilityTemplate> sAbilities;
 static std::unordered_map<uint32, size_t> sAbilityByCard;    // card id -> index
 static std::unordered_map<uint32, uint32> sCardBySpell;      // any rank -> card id
 static std::unordered_map<uint32, std::vector<uint32>> sTalentRanks;    // talent card id -> its rank spells
+// Evolutions: an evolved card (kind 4) -> the two cards it fuses (any rank).
+static std::unordered_map<uint32, std::pair<uint32, uint32>> sEvolutions;
+static uint8 const KIND_CUSTOM = 2;
+static uint8 const KIND_EVOLUTION = 4;
 
 struct OwnedAbility
 {
@@ -640,7 +644,8 @@ static std::string OptionLine(Player const* player, uint32 index, Option const& 
              << CardRankOf(option.id, option.spellId) << "~" << uint32(option.rarity) << "~" << uint32(ability ? ability->classId : 0) << "~"
              << (spell ? spell->SpellIconID : 0) << "~" << (spell ? spell->School : 0) << "~"
              << (spell ? spell->powerType : 0) << "~" << (spell ? spell->manaCost : 0) << "~"
-             << Clean(spell ? spell->SpellName[0] : "Unknown") << "~" << (ranks ? ranks->size() : 0);
+             << Clean(spell ? spell->SpellName[0] : "Unknown") << "~" << (ranks ? ranks->size() : 0) << "~"
+             << (ability && ability->kind == KIND_EVOLUTION ? "e" : ability && ability->kind == KIND_CUSTOM ? "c" : ability && ability->kind == 1 ? "r" : "a");
     }
     else
     {
@@ -722,7 +727,8 @@ void SendBook(Player* player)
         std::ostringstream line;
         line << "WC~bk~" << ability.cardId << "~" << ability.firstSpell << "~" << uint32(ability.classId) << "~"
              << spell->SpellIconID << "~" << uint32(ability.rarity) << "~" << ability.minLevel << "~"
-             << Clean(spell->SpellName[0]) << "~" << (ability.talent ? "t" : (ability.kind == 1 ? "r" : "a"));
+             << Clean(spell->SpellName[0]) << "~"
+             << (ability.talent ? "t" : ability.kind == 1 ? "r" : ability.kind == KIND_CUSTOM ? "c" : ability.kind == KIND_EVOLUTION ? "e" : "a");
         Send(player, line.str());
     }
     Send(player, "WC~book~end");
@@ -793,6 +799,13 @@ static void AbilityCandidates(Player const* player, PlayerCards const& cards, st
             continue;
         if (ability.classOnly && ability.classId != playerClass)
             continue;
+        bool evolution = ability.kind == KIND_EVOLUTION;
+        if (evolution)
+        {
+            auto pair = sEvolutions.find(ability.cardId);
+            if (pair == sEvolutions.end() || !cards.abilities.count(pair->second.first) || !cards.abilities.count(pair->second.second))
+                continue;
+        }
         if (ability.minLevel > level)
             continue;
         uint32 best = BestRankFor(ability.firstSpell, level);
@@ -810,6 +823,8 @@ static void AbilityCandidates(Player const* player, PlayerCards const& cards, st
             float weight = ability.weight * RarityWeight[std::min<uint8>(ability.rarity, MAX_RARITY - 1)];
             if (ability.classId == playerClass)
                 weight *= sSettings.ownClassWeight;
+            if (evolution)
+                weight = ability.weight * 3.0f;     // you have both halves: it shows up often
             fresh.push_back({ ability.cardId, best, weight });
         }
     }
@@ -922,6 +937,18 @@ static bool DealAbilityOffer(Player const* player, PlayerCards& cards)
             rankUps.erase(rankUps.begin() + index);
         }
     }
+
+    // An evolution you can make (you hold both of its cards) always gets a slot.
+    std::vector<Candidate> evolutions;
+    for (size_t i = fresh.size(); i-- > 0;)
+        if (AbilityTemplate const* ability = FindAbility(fresh[i].cardId))
+            if (ability->kind == KIND_EVOLUTION)
+            {
+                evolutions.push_back(fresh[i]);
+                fresh.erase(fresh.begin() + i);
+            }
+    if (!evolutions.empty() && cards.offer.size() < count)
+        cards.offer.push_back(AbilityOption(evolutions[urand(0, evolutions.size() - 1)]));
 
     std::vector<Candidate> pool = fresh;
     pool.insert(pool.end(), rankUps.begin(), rankUps.end());
@@ -1129,6 +1156,7 @@ void LoadFromDB()
     sAbilityByCard.clear();
     sCardBySpell.clear();
     sTalentRanks.clear();
+    sEvolutions.clear();
 
     std::unique_ptr<QueryResult> result = WorldDatabase.Query(
         "SELECT `card_id`, `spell_id`, `class_id`, `kind`, `rarity`, `weight`, `class_only` "
@@ -1210,6 +1238,26 @@ void LoadFromDB()
         sAbilities.push_back(card);
         ++talents;
     }
+
+    // Evolutions: the cards each evolved card fuses, by any rank of their spells.
+    if (std::unique_ptr<QueryResult> evolutions = WorldDatabase.Query("SELECT `card_id`, `spell_a`, `spell_b` FROM `wildcards_evolution`"))
+    {
+        do
+        {
+            Field* f = evolutions->Fetch();
+            // spell_a/b are spell ids: look them up as spells first, since a
+            // spell id like 133 is also some other card's id.
+            AbilityTemplate const* a = FindAbilityForCommand(f[1].GetUInt32());
+            AbilityTemplate const* b = FindAbilityForCommand(f[2].GetUInt32());
+            AbilityTemplate const* evolved = FindAbility(f[0].GetUInt32());
+            if (a && b && evolved && evolved->kind == KIND_EVOLUTION)
+                sEvolutions[f[0].GetUInt32()] = { a->cardId, b->cardId };
+            else
+                sLog.Out(LOG_DBERROR, LOG_LVL_MINIMAL, "Wild Cards: evolution %u (spells %u + %u) has a missing card; skipped.",
+                    f[0].GetUInt32(), f[1].GetUInt32(), f[2].GetUInt32());
+        } while (evolutions->NextRow());
+    }
+    sLog.Out(LOG_BASIC, LOG_LVL_MINIMAL, ">> Wild Cards: %u evolutions loaded.", uint32(sEvolutions.size()));
 
     LoadPackGear();
 
@@ -2442,6 +2490,23 @@ bool Pick(Player* player, uint32 index, std::string& error)
             text << "/" << ranks->size();
         text << ")";
         Send(player, text.str());
+        // An evolution fuses its two cards into this one: they go, and the
+        // pick spent on the second comes back.
+        auto evolution = sEvolutions.find(option.id);
+        if (evolution != sEvolutions.end())
+        {
+            std::string fused;
+            for (uint32 part : { evolution->second.first, evolution->second.second })
+                if (AbilityTemplate const* component = FindAbility(part))
+                {
+                    if (SpellEntry const* partSpell = Spell(component->firstSpell))
+                        fused += (fused.empty() ? "" : " and ") + Clean(partSpell->SpellName[0]);
+                    cards->abilities.erase(part);
+                    ForgetCard(player, *component);
+                }
+            ++cards->abilityPicks;
+            Send(player, "WC~picked~" + fused + " fused into " + Clean(spell->SpellName[0]) + "! You get a card pick back.");
+        }
         ApplySets(player, *cards);
         SendCards(player, *cards);
     }
