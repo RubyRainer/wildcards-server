@@ -20,6 +20,7 @@
  */
 
 #include "GameObject.h"
+#include "WildCards.h"
 #include "QuestDef.h"
 #include "ObjectMgr.h"
 #include "PoolManager.h"
@@ -1404,6 +1405,10 @@ void GameObject::Use(Unit* user)
 
     // Nostalrius : Compatible avec les Unit comme caster.
     if (AI() && AI()->OnUse(user))
+        return;
+
+    // Wild Cards: Card Shrines.
+    if (user->IsPlayer() && WildCards::OnGameObjectUse(static_cast<Player*>(user), this))
         return;
 
     if (user->IsPlayer())

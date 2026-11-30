@@ -225,6 +225,8 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
     }
     else if (sub == "reset")
         ok = WildCards::ResetCards(target, result);
+    else if (sub == "champion")
+        ok = WildCards::SummonChampion(player, result);
     else
         result = WildCardsHelp;
 

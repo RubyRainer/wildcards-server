@@ -3376,6 +3376,23 @@ DynamicRespawn.PlayersMaxLevelDiff = 0
 #        Percent chance that a stat card is cursed: a bigger upside paid for with another stat.
 #        Default:     10
 #
+#    WildCards.HeroMode
+#        No classes: every new character is a Hero (a warrior underneath, shown as Hero) with
+#        every weapon and armor and two random starting cards.
+#        Default:     1
+#
+#    WildCards.TalentCards
+#        A talent offer every level from 10 (talent points are off).
+#        Default:     1
+#
+#    WildCards.FriendRevive
+#        Friends revive a dead player by standing at their body for 5 seconds.
+#        Default:     1
+#
+#    WildCards.InstanceScaling, WildCards.Difficulty
+#        Dungeons scale to the group's size; their health and damage in percent (50-200).
+#        Default:     1, 100
+#
 ###################################################################################################################
 
 WildCards.Enable = 1
@@ -3389,3 +3406,8 @@ WildCards.RerollEvery = 5
 WildCards.BanishesAtStart = 1
 WildCards.BanishEvery = 10
 WildCards.CurseChance = 10
+WildCards.HeroMode = 1
+WildCards.TalentCards = 1
+WildCards.FriendRevive = 1
+WildCards.InstanceScaling = 1
+WildCards.Difficulty = 100

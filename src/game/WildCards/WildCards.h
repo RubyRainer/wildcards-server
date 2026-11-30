@@ -25,6 +25,8 @@
 class Player;
 class Unit;
 class Creature;
+class GameObject;
+class Group;
 
 namespace WildCards
 {
@@ -50,10 +52,17 @@ namespace WildCards
     float LifestealFraction(Player const* player);      // Lifesteal cards (0..1)
     float CooldownReduction(Player const* player);      // Cooldown Reduction cards (0..0.5)
     bool  TalentPointsOff();                            // talents come from cards: no talent points
+    bool  HeroMode();                                   // no classes: every character is a Hero
+    uint8 CreationClass(uint8 requested);               // the class a new character really gets
 
     // ---- Dungeon scaling (host option) --------------------------------------
     void OnCreatureCreated(Creature* creature);         // end of Creature::SelectLevel
     void OnCreatureCombat(Creature* creature);          // a creature starts a fight
+
+    // ---- World: Card Guardians, Card Shrines, Wild Card Champions -------------
+    void OnCreatureKilled(Creature* creature, Player* tap, Group* group);   // Unit::Kill
+    bool OnGameObjectUse(Player* player, GameObject* object);               // true: handled (a Card Shrine)
+    bool SummonChampion(Player* player, std::string& result);               // .wc champion: a world boss now
 
     // ---- Player actions (`.wc` commands) ------------------------------------
     void Sync(Player* player);                          // resend everything to the addon

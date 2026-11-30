@@ -1030,6 +1030,10 @@ void Unit::Kill(Unit* pVictim, SpellEntry const* spellProto, bool durabilityLoss
             pGroupTap = pPlayerTap->GetGroup();
     }
 
+    // Wild Cards: Card Guardians and Wild Card Champions reward their killers.
+    if (pCreatureVictim)
+        WildCards::OnCreatureKilled(pCreatureVictim, pPlayerTap, pGroupTap);
+
     // Nostalrius: Loot disabled per map (removes XP and reputation here)
     bool allowLoot = !sObjectMgr.IsMapLootDisabled(GetMapId());
     // call kill spell proc event (before real die and combat stop to triggering auras removed at death/combat stop)

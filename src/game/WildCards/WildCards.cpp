@@ -33,6 +33,11 @@
 #include "Corpse.h"
 #include "Map.h"
 #include "DBCStores.h"
+#include "GameObject.h"
+#include "Group.h"
+#include "SQLStorages.h"
+#include "Bag.h"
+#include "Item.h"
 
 #include <algorithm>
 #include <cmath>
@@ -189,6 +194,9 @@ struct Settings
     bool   friendRevive    = true;      // friends can revive a dead player (.wc revive)
     bool   instanceScaling = true;      // dungeons scale to the group's size
     uint32 difficulty      = 100;       // percent health and damage of dungeon creatures
+    bool   heroMode        = true;      // no classes: every character is a Hero (a warrior underneath)
+    uint32 guardianChance  = 150;       // 1 in this many open-world creatures is a Card Guardian (0: none)
+    uint32 championMinutes = 90;        // a Wild Card Champion every this many minutes (0: none)
 };
 
 static Settings sSettings;
@@ -231,6 +239,9 @@ struct PlayerCards
     uint32 bonusPicks   = 0;
     uint8  offerKind    = OFFER_NONE;
     std::vector<Option> offer;
+    std::vector<uint32> pendingLearn;           // spells learned before the addon listened (starting abilities)
+    std::set<uint32> shrines;                   // Card Shrines drawn from (gameobject guids)
+    uint32 worldTimer   = 0;
 
     std::map<uint8, float> applied;             // what is applied to the unit right now
     uint32 appliedSets[MAX_SPELL_SCHOOL] = {};  // school set bonus percent applied
@@ -246,6 +257,10 @@ struct PlayerCards
 // ============================================================================
 
 static void ForgetCard(Player* player, struct AbilityTemplate const& ability);
+void TryChampion(Player* player);
+static void ScaleGear(Player* player);
+static void LoadGearEnchants();
+static void GivePack(Player* player);
 
 static PlayerCards* Cards(Player const* player)
 {
@@ -770,7 +785,9 @@ static void AbilityCandidates(Player const* player, PlayerCards const& cards, st
                               std::vector<Candidate>& fresh, std::vector<Candidate>& rankUps)
 {
     uint32 level = player->GetLevel();
-    uint8 playerClass = player->GetClass();
+    // A Hero has no class: no class's cards are favoured, and cards that need
+    // a class's stance, form, pet or totem are never dealt.
+    uint8 playerClass = sSettings.heroMode ? 0 : player->GetClass();
     for (AbilityTemplate const& ability : sAbilities)
     {
         if (ability.talent || exclude.count(ability.cardId) || cards.banished.count(ability.cardId))
@@ -817,7 +834,7 @@ static void TalentCandidates(Player const* player, PlayerCards const& cards, std
                              uint32 levelBonus, uint8 minRow, std::vector<Candidate>& out)
 {
     uint32 level = player->GetLevel() + levelBonus;
-    uint8 playerClass = player->GetClass();
+    uint8 playerClass = sSettings.heroMode ? 0 : player->GetClass();
     for (AbilityTemplate const& ability : sAbilities)
     {
         if (!ability.talent || ability.row < minRow || ability.minLevel > level)
@@ -1105,6 +1122,9 @@ void LoadFromDB()
     sSettings.friendRevive    = sConfig.GetBoolDefault("WildCards.FriendRevive", true);
     sSettings.instanceScaling = sConfig.GetBoolDefault("WildCards.InstanceScaling", true);
     sSettings.difficulty      = std::min<uint32>(std::max<int32>(sConfig.GetIntDefault("WildCards.Difficulty", 100), 50), 200);
+    sSettings.heroMode        = sConfig.GetBoolDefault("WildCards.HeroMode", true);
+    sSettings.guardianChance  = std::max<int32>(sConfig.GetIntDefault("WildCards.GuardianChance", 150), 0);
+    sSettings.championMinutes = std::max<int32>(sConfig.GetIntDefault("WildCards.ChampionMinutes", 90), 0);
 
     sAbilities.clear();
     sAbilityByCard.clear();
@@ -1192,6 +1212,8 @@ void LoadFromDB()
         ++talents;
     }
 
+    LoadGearEnchants();
+
     // The host's own settings for this world override the config file.
     if (std::unique_ptr<QueryResult> saved = CharacterDatabase.Query("SELECT `name`, `value` FROM `wildcards_settings`"))
     {
@@ -1205,6 +1227,188 @@ void LoadFromDB()
 
     sLog.Out(LOG_BASIC, LOG_LVL_MINIMAL, ">> Wild Cards: %u ability cards loaded (%u skipped), %u talent cards, %u stat cards, %u cards per offer, stat offer every %u levels.",
         uint32(sAbilities.size()) - talents, skipped, talents, uint32(sizeof(StatList) / sizeof(StatList[0])), sSettings.cardsPerOffer, sSettings.statInterval);
+}
+
+// ============================================================================
+// Heroes
+// ============================================================================
+// With Hero mode on there are no classes: every character is created as a
+// warrior (the client shows the class as "Hero"), can use every weapon and
+// armor, starts with two random ability cards and gets everything else from
+// cards. Characters made before Hero mode are turned into Heroes at their
+// next login (migration 20261130110001 lists them).
+
+struct Proficiency
+{
+    uint32 spell;
+    uint16 skill;
+    bool   weapon;      // weapon skills grow with level; armor is learned or not
+};
+
+static Proficiency const HeroProficiencies[] =
+{
+    { 196, 44, true }, { 197, 172, true }, { 198, 54, true }, { 199, 160, true }, { 200, 229, true },
+    { 201, 43, true }, { 202, 55, true }, { 227, 136, true }, { 264, 45, true }, { 266, 46, true },
+    { 1180, 173, true }, { 2567, 176, true }, { 5011, 226, true }, { 5009, 228, true }, { 15590, 473, true },
+    { 674, 118, false }, { 9078, 415, false }, { 9077, 414, false }, { 8737, 413, false }, { 750, 293, false },
+    { 9116, 433, false },
+};
+
+// The ranged attacks that go with those weapons.
+static uint32 const HeroShots[] = { 5019, 2480, 7918, 7919, 2764 };
+
+bool HeroMode()
+{
+    return sSettings.enabled && sSettings.heroMode;
+}
+
+uint8 CreationClass(uint8 requested)
+{
+    return HeroMode() ? uint8(CLASS_WARRIOR) : requested;
+}
+
+static void EnsureHeroGear(Player* player)
+{
+    uint16 levelMax = uint16(std::max<uint32>(player->GetLevel() * 5, 5));
+    for (Proficiency const& p : HeroProficiencies)
+    {
+        if (!player->HasSpell(p.spell))
+            player->LearnSpell(p.spell, false);
+        if (!player->HasSkill(p.skill))
+            player->SetSkill(p.skill, 1, p.weapon ? levelMax : 1);
+    }
+    for (uint32 shot : HeroShots)
+        if (!player->HasSpell(shot))
+            player->LearnSpell(shot, false);
+}
+
+// Whether a known spell is a class's own (its skill line is a class line):
+// what a Hero only gets from cards.
+static bool IsClassSpell(uint32 spellId)
+{
+    SkillLineAbilityMapBounds bounds = sSpellMgr.GetSkillLineAbilityMapBoundsBySpellId(spellId);
+    for (auto itr = bounds.first; itr != bounds.second; ++itr)
+        if (SkillLineEntry const* line = sSkillLineStore.LookupEntry(itr->second->skillId))
+            if (line->categoryId == SKILL_CATEGORY_CLASS)
+                return true;
+    return false;
+}
+
+static bool OwnsCardSpell(PlayerCards const& cards, uint32 spellId)
+{
+    auto card = sCardBySpell.find(spellId);
+    if (card == sCardBySpell.end())
+        return false;
+    auto owned = cards.abilities.find(card->second);
+    if (owned == cards.abilities.end())
+        return false;
+    // Any rank up to the one the card holds.
+    if (std::vector<uint32> const* ranks = TalentRanks(card->second))
+        return std::find(ranks->begin(), ranks->end(), spellId) != ranks->end();
+    return true;
+}
+
+// An old character becomes a Hero: the class spells it didn't get from cards
+// (its starting spells, trained spells, spent talent points) are unlearned and
+// each active one becomes an ability pick. Its old class's starting spells are
+// gone already (the server teaches a class's starting spells at every login
+// and never saves them), so they are counted from the old class's list.
+static void ConvertToHero(Player* player, PlayerCards& cards, uint8 oldClass)
+{
+    uint32 picks = 0;
+    if (oldClass == CLASS_WARRIOR)
+        picks += 2;     // Heroic Strike and Battle Stance, which Heroes are no longer taught
+    else if (oldClass)
+        if (PlayerInfo const* info = sObjectMgr.GetPlayerInfo(player->GetRace(), oldClass))
+            for (uint32 spellId : info->spell)
+                if (SpellEntry const* spell = Spell(spellId))
+                    if (!spell->IsPassiveSpell() && IsClassSpell(spellId) && !OwnsCardSpell(cards, spellId))
+                        ++picks;
+
+    std::vector<uint32> remove;
+    for (auto const& itr : player->GetSpellMap())
+    {
+        if (itr.second.state == PLAYERSPELL_REMOVED || !itr.second.active)
+            continue;
+        if (OwnsCardSpell(cards, itr.first) || !IsClassSpell(itr.first))
+            continue;
+        remove.push_back(itr.first);
+    }
+    for (uint32 spellId : remove)
+    {
+        SpellEntry const* spell = Spell(spellId);
+        if (spell && !spell->IsPassiveSpell())
+            ++picks;
+        player->RemoveSpell(spellId, false, false);
+    }
+    cards.abilityPicks += picks;
+    std::ostringstream text;
+    text << "WC~picked~You are a Hero now: no class, just cards." ;
+    if (picks)
+        text << " Your " << picks << " class spells became " << picks << " ability picks.";
+    Send(player, text.str());
+}
+
+// Whether a spell hurts something: direct, weapon or periodic damage.
+static bool IsAttackSpell(SpellEntry const* spell)
+{
+    for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
+    {
+        switch (spell->Effect[i])
+        {
+            case SPELL_EFFECT_SCHOOL_DAMAGE:
+            case SPELL_EFFECT_WEAPON_DAMAGE_NOSCHOOL:
+            case SPELL_EFFECT_WEAPON_PERCENT_DAMAGE:
+            case SPELL_EFFECT_WEAPON_DAMAGE:
+            case SPELL_EFFECT_NORMALIZED_WEAPON_DMG:
+                return true;
+            case SPELL_EFFECT_APPLY_AURA:
+                if (spell->EffectApplyAuraName[i] == SPELL_AURA_PERIODIC_DAMAGE)
+                    return true;
+                break;
+            default:
+                break;
+        }
+    }
+    return false;
+}
+
+static bool IsTrackingSpell(SpellEntry const* spell)
+{
+    for (uint32 i = 0; i < MAX_EFFECT_INDEX; ++i)
+        if (spell->EffectApplyAuraName[i] == SPELL_AURA_TRACK_CREATURES || spell->EffectApplyAuraName[i] == SPELL_AURA_TRACK_RESOURCES)
+            return true;
+    return false;
+}
+
+// A new Hero's first two cards: random low-level abilities, the first one an
+// attack, neither a passive or a tracking spell.
+static void DealStartingAbilities(Player* player, PlayerCards& cards, uint32 count)
+{
+    std::vector<Candidate> fresh, rankUps, attacks, active;
+    AbilityCandidates(player, cards, {}, fresh, rankUps);
+    for (Candidate const& candidate : fresh)
+        if (SpellEntry const* spell = Spell(candidate.spellId))
+            if (!spell->IsPassiveSpell() && !IsTrackingSpell(spell))
+            {
+                active.push_back(candidate);
+                if (IsAttackSpell(spell))
+                    attacks.push_back(candidate);
+            }
+    std::set<uint32> learned;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        std::vector<Candidate> const& pool = (i == 0 && !attacks.empty()) ? attacks : active;
+        std::vector<bool> taken(pool.size(), false);
+        for (size_t j = 0; j < pool.size(); ++j)
+            taken[j] = learned.count(pool[j].cardId) != 0;
+        int index = PickWeighted(pool, taken);
+        if (index < 0)
+            break;
+        learned.insert(pool[index].cardId);
+        LearnAbility(player, cards, pool[index].cardId, pool[index].spellId);
+        cards.pendingLearn.push_back(pool[index].spellId);
+    }
 }
 
 void OnLogin(Player* player)
@@ -1224,6 +1428,7 @@ void OnLogin(Player* player)
     player->SetWildCards(cards);
     uint32 guid = player->GetGUIDLow();
     uint32 level = player->GetLevel();
+    bool fresh = false;
 
     if (std::unique_ptr<QueryResult> state = CharacterDatabase.PQuery(
             "SELECT `ability_picks`, `stat_picks`, `rerolls`, `banishes`, `xp_bank`, `bonus_picks`, `offer_kind`, `offer`, "
@@ -1255,6 +1460,7 @@ void OnLogin(Player* player)
         cards->ultimatePicks = (level >= 20) + (level >= 40) + (level >= 60);
         cards->rerolls = sSettings.rerollsAtStart + level / sSettings.rerollEvery;
         cards->banishes = sSettings.banishesAtStart + level / sSettings.banishEvery;
+        fresh = true;
     }
 
     if (std::unique_ptr<QueryResult> owned = CharacterDatabase.PQuery(
@@ -1292,9 +1498,30 @@ void OnLogin(Player* player)
         while (banished->NextRow());
     }
 
+    if (std::unique_ptr<QueryResult> shrines = CharacterDatabase.PQuery(
+            "SELECT `shrine` FROM `character_wildcards_shrines` WHERE `guid` = %u", guid))
+    {
+        do
+            cards->shrines.insert(shrines->Fetch()[0].GetUInt32());
+        while (shrines->NextRow());
+    }
+
     cards->loaded = true;
 
     ApplyFriendlyFactions(player);
+
+    if (HeroMode() && player->GetClass() == CLASS_WARRIOR)
+    {
+        EnsureHeroGear(player);
+        if (std::unique_ptr<QueryResult> convert = CharacterDatabase.PQuery(
+                "SELECT `old_class` FROM `character_wildcards_hero` WHERE `guid` = %u", guid))
+        {
+            ConvertToHero(player, *cards, convert->Fetch()[0].GetUInt8());
+            CharacterDatabase.PExecute("DELETE FROM `character_wildcards_hero` WHERE `guid` = %u", guid);
+        }
+        else if (fresh && level == 1)
+            DealStartingAbilities(player, *cards, 2);
+    }
 
     // The spells are the character's own; relearn any the spell book lost.
     for (auto const& itr : cards->abilities)
@@ -1379,6 +1606,8 @@ void OnSave(Player* player)
 
 void DeleteCharacter(uint32 lowGuid)
 {
+    CharacterDatabase.PExecute("DELETE FROM `character_wildcards_shrines` WHERE `guid` = %u", lowGuid);
+    CharacterDatabase.PExecute("DELETE FROM `character_wildcards_hero` WHERE `guid` = %u", lowGuid);
     CharacterDatabase.PExecute("DELETE FROM `character_wildcards` WHERE `guid` = %u", lowGuid);
     CharacterDatabase.PExecute("DELETE FROM `character_wildcards_stats` WHERE `guid` = %u", lowGuid);
     CharacterDatabase.PExecute("DELETE FROM `character_wildcards_banished` WHERE `guid` = %u", lowGuid);
@@ -1418,6 +1647,9 @@ void OnLevelChanged(Player* player, uint32 oldLevel)
     }
 
     ApplyStats(player, *cards);     // level-scaled stats (magic resistance)
+    ScaleGear(player);
+    if (HeroMode() && player->GetClass() == CLASS_WARRIOR)
+        EnsureHeroGear(player);
     if (cards->offerKind == OFFER_NONE)
     {
         DealNext(player, *cards);
@@ -1462,6 +1694,15 @@ void OnUpdate(Player* player, uint32 diff)
     if (!cards || !cards->loaded)
         return;
 
+    // World bosses (once in a while, near someone out in the world).
+    if (cards->worldTimer > diff)
+        cards->worldTimer -= diff;
+    else
+    {
+        cards->worldTimer = 5000;
+        TryChampion(player);
+    }
+
     // Stat card and set auras, back after death or anything that removed them.
     if (cards->checkTimer > diff)
         cards->checkTimer -= diff;
@@ -1473,6 +1714,7 @@ void OnUpdate(Player* player, uint32 diff)
             ApplyStats(player, *cards);
             ApplySets(player, *cards);
         }
+        ScaleGear(player);
     }
 
     if (cards->powerTimer > diff)
@@ -1734,6 +1976,388 @@ static void ScaleCreature(Creature* creature)
         creature->SetHealthPercent(percent);
 }
 
+// ============================================================================
+// World: Card Guardians, Card Shrines, Wild Card Champions
+// ============================================================================
+// Card Guardians: about 1 in 150 open-world creatures spawns bigger, tougher
+// and glowing purple; whoever kills it gets a bonus card pick. Card Shrines
+// stand beside every flight master and deal each character one card, once.
+// Wild Card Champions: every 90 minutes a world boss appears near someone out
+// in the world, and everyone who helps kill it gets two picks.
+
+static uint32 const SPELL_GLOW_PURPLE = 22581;     // Glowy (Purple)
+static uint32 const SPELL_GLOW_ORANGE = 22579;     // Glowy (Orange)
+static uint32 const SHRINE_ENTRY = 990100;
+static uint32 const CHAMPION_FIRST = 990010;       // six of them, by level
+static uint32 const ChampionLevels[] = { 12, 22, 32, 42, 52, 60 };
+static uint32 const CHAMPION_MINUTES_ALIVE = 30;
+
+static std::mutex sWorldLock;
+static std::set<ObjectGuid> sGuardians;
+static time_t sNextChampionAt = 0;
+static time_t sChampionUntil = 0;
+static ObjectGuid sChampion;
+
+static void GrantPick(Player* player, char const* why, uint32 ability, uint32 stat, uint32 talent)
+{
+    PlayerCards* cards = Cards(player);
+    if (!cards || !cards->loaded)
+        return;
+    cards->abilityPicks += ability;
+    cards->statPicks += stat;
+    if (player->GetLevel() >= 10)
+        cards->talentPicks += talent;
+    else
+        cards->abilityPicks += talent;
+    Send(player, std::string("WC~picked~") + why);
+    if (cards->offerKind == OFFER_NONE)
+    {
+        DealNext(player, *cards);
+        SendOffer(player, *cards);
+    }
+    SendState(player, *cards);
+}
+
+static bool CanBeGuardian(Creature* creature)
+{
+    if (!sSettings.enabled || !sSettings.guardianChance)
+        return false;
+    Map* map = creature->FindMap();
+    if (!map || (creature->GetMapId() != 0 && creature->GetMapId() != 1))
+        return false;
+    if (creature->IsPet() || creature->IsTemporarySummon() || creature->GetCharmerOrOwnerGuid())
+        return false;
+    CreatureInfo const* info = creature->GetCreatureInfo();
+    if (!info || info->rank > 1 || info->npc_flags || creature->IsCivilian() || creature->GetLevel() < 5)
+        return false;
+    if (info->type == CREATURE_TYPE_CRITTER || info->type == CREATURE_TYPE_NOT_SPECIFIED || info->type == CREATURE_TYPE_TOTEM)
+        return false;
+    return creature->IsHostileToPlayers() || creature->IsNeutralToAll();
+}
+
+static void SetGuardian(Creature* creature, bool on)
+{
+    float const sign = on ? 1.0f : -1.0f;
+    creature->HandleStatModifier(UNIT_MOD_HEALTH, TOTAL_PCT, 200.0f, on);
+    for (UnitMods mod : { UNIT_MOD_DAMAGE_MAINHAND, UNIT_MOD_DAMAGE_OFFHAND, UNIT_MOD_DAMAGE_RANGED })
+        creature->HandleStatModifier(mod, TOTAL_PCT, 50.0f, on);
+    creature->SetObjectScale(on ? creature->GetObjectScale() * 1.35f : creature->GetObjectScale() / 1.35f);
+    (void)sign;
+    if (on)
+    {
+        creature->SetHealthPercent(100.0f);
+        creature->CastSpell(creature, SPELL_GLOW_PURPLE, true);
+    }
+}
+
+static void RollGuardian(Creature* creature)
+{
+    bool was = false;
+    {
+        std::lock_guard<std::mutex> lock(sWorldLock);
+        was = sGuardians.erase(creature->GetObjectGuid()) != 0;
+    }
+    if (was)
+        SetGuardian(creature, false);   // a respawn: roll again
+    if (!CanBeGuardian(creature) || urand(1, sSettings.guardianChance) != 1)
+        return;
+    SetGuardian(creature, true);
+    std::lock_guard<std::mutex> lock(sWorldLock);
+    sGuardians.insert(creature->GetObjectGuid());
+}
+
+// Everyone near the kill: the tapping group's members (or the tapper), and for
+// a champion everyone who stood within reach of it.
+static std::vector<Player*> KillHelpers(Creature* creature, Player* tap, Group* group, float range, bool everyoneNear)
+{
+    std::vector<Player*> helpers;
+    if (group)
+    {
+        for (GroupReference* itr = group->GetFirstMember(); itr; itr = itr->next())
+            if (Player* member = itr->getSource())
+                if (member->IsInMap(creature) && member->IsWithinDistInMap(creature, range))
+                    helpers.push_back(member);
+    }
+    else if (tap && tap->IsInMap(creature))
+        helpers.push_back(tap);
+    if (everyoneNear)
+    {
+        Map::PlayerList const& players = creature->GetMap()->GetPlayers();
+        for (auto itr = players.begin(); itr != players.end(); ++itr)
+            if (Player* player = itr->getSource())
+                if (player->IsWithinDistInMap(creature, range) && std::find(helpers.begin(), helpers.end(), player) == helpers.end())
+                    helpers.push_back(player);
+    }
+    return helpers;
+}
+
+void OnCreatureKilled(Creature* creature, Player* tap, Group* group)
+{
+    if (!creature || !sSettings.enabled)
+        return;
+    bool guardian = false, champion = false;
+    {
+        std::lock_guard<std::mutex> lock(sWorldLock);
+        guardian = sGuardians.erase(creature->GetObjectGuid()) != 0;
+        if (creature->GetObjectGuid() == sChampion)
+        {
+            champion = true;
+            sChampion.Clear();
+            sChampionUntil = 0;
+        }
+    }
+    if (guardian)
+        for (Player* player : KillHelpers(creature, tap, group, 100.0f, false))
+        {
+            GrantPick(player, "You defeated a Card Guardian: a bonus card pick!", 1, 0, 0);
+            if (urand(1, 3) == 1)
+                GivePack(player);
+        }
+    if (champion)
+    {
+        std::vector<Player*> helpers = KillHelpers(creature, tap, group, 80.0f, true);
+        for (Player* player : helpers)
+        {
+            GrantPick(player, "The Wild Card Champion falls: two card picks and a Wild Card Pack!", 1, 1, 0);
+            GivePack(player);
+        }
+        std::string who = tap ? tap->GetName() : "Heroes";
+        std::string text = "|cffff8000The Wild Card Champion was defeated by " + who
+            + (helpers.size() > 1 ? " and friends" : "") + "!|r";
+        sWorld.SendGlobalText(text.c_str(), nullptr);
+    }
+}
+
+bool OnGameObjectUse(Player* player, GameObject* object)
+{
+    if (!player || !object || object->GetEntry() != SHRINE_ENTRY)
+        return false;
+    PlayerCards* cards = Cards(player);
+    if (!cards || !cards->loaded)
+        return true;
+    uint32 shrine = object->GetGUIDLow();
+    if (cards->shrines.count(shrine))
+    {
+        Send(player, "WC~err~You have drawn from this shrine already. Find another!");
+        return true;
+    }
+    cards->shrines.insert(shrine);
+    CharacterDatabase.PExecute("REPLACE INTO `character_wildcards_shrines` (`guid`, `shrine`) VALUES (%u, %u)", player->GetGUIDLow(), shrine);
+    uint32 roll = urand(1, 100);
+    if (roll <= 45)
+        GrantPick(player, "The Card Shrine deals you a stat card!", 0, 1, 0);
+    else if (roll <= 85)
+        GrantPick(player, "The Card Shrine deals you an ability card!", 1, 0, 0);
+    else
+        GrantPick(player, "The Card Shrine deals you a talent card!", 0, 0, 1);
+    return true;
+}
+
+void TryChampion(Player* player)
+{
+    if (!sSettings.enabled || !sSettings.championMinutes)
+        return;
+    time_t now = time(nullptr);
+    {
+        std::lock_guard<std::mutex> lock(sWorldLock);
+        if (!sNextChampionAt)
+            sNextChampionAt = now + time_t(sSettings.championMinutes) * 60;
+        if (sChampionUntil && now > sChampionUntil)
+        {
+            sChampion.Clear();      // it went home
+            sChampionUntil = 0;
+        }
+        if (now < sNextChampionAt || !sChampion.IsEmpty())
+            return;
+    }
+    // Someone out in the world, not in town, a fight or a flight.
+    if (player->GetLevel() < 10 || !player->IsAlive() || player->IsInCombat() || player->IsTaxiFlying()
+        || (player->GetMapId() != 0 && player->GetMapId() != 1) || player->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_RESTING))
+        return;
+    {
+        std::lock_guard<std::mutex> lock(sWorldLock);
+        if (now < sNextChampionAt || !sChampion.IsEmpty())
+            return;
+        sNextChampionAt = now + time_t(sSettings.championMinutes) * 60;
+    }
+
+    uint32 tier = 0;
+    for (uint32 i = 0; i < 6; ++i)
+        if (ChampionLevels[i] <= player->GetLevel() + 3)
+            tier = i;
+    float x, y, z;
+    player->GetNearPoint(player, x, y, z, 2.0f, 40.0f, frand(0.0f, float(2 * M_PI)));
+    Creature* champion = player->SummonCreature(CHAMPION_FIRST + tier, x, y, z, player->GetAngle(x, y) + float(M_PI),
+        TEMPSUMMON_TIMED_OR_DEAD_DESPAWN, CHAMPION_MINUTES_ALIVE * 60 * 1000, true);
+    if (!champion)
+        return;
+    champion->CastSpell(champion, SPELL_GLOW_ORANGE, true);
+    {
+        std::lock_guard<std::mutex> lock(sWorldLock);
+        sChampion = champion->GetObjectGuid();
+        sChampionUntil = now + CHAMPION_MINUTES_ALIVE * 60;
+    }
+    std::string zone = "the world";
+    if (AreaEntry const* area = sAreaStorage.LookupEntry<AreaEntry>(player->GetZoneId()))
+        if (area->Name)
+            zone = area->Name;
+    std::string text = "|cffff8000A Wild Card Champion has appeared in " + zone + " near " + player->GetName()
+        + "! Defeat it within 30 minutes for two card picks each.|r";
+    sWorld.SendGlobalText(text.c_str(), nullptr);
+}
+
+// ============================================================================
+// Wild Card gear: stats that grow with the wearer
+// ============================================================================
+// Twelve pieces (migration 20261130130000) carry no stats of their own: the
+// server puts the game's own "+N Stamina"-style enchantments on their three
+// property slots for the owner's level and raises them as the owner levels.
+
+enum GearStat : uint8 { GS_STR, GS_AGI, GS_STA, GS_INT, GS_SPI, GS_ARMOR, GS_AP, GS_HEAL, MAX_GEAR_STAT };
+static char const* const GearStatNames[MAX_GEAR_STAT] = { "Strength", "Agility", "Stamina", "Intellect", "Spirit", "Armor", "Attack Power", "Healing Spells" };
+
+struct GearPiece
+{
+    uint32 entry;
+    uint8  stat[3];
+    float  weight[3];
+};
+
+static GearPiece const GearPieces[] =
+{
+    { 990200, { GS_STA, GS_INT, GS_ARMOR }, { 1.0f, 0.8f, 0.9f } },     // Helm
+    { 990201, { GS_STA, GS_STR, GS_ARMOR }, { 0.8f, 0.8f, 0.8f } },     // Pauldrons
+    { 990202, { GS_STA, GS_AGI, GS_ARMOR }, { 1.1f, 0.9f, 1.0f } },     // Breastplate
+    { 990203, { GS_STR, GS_AGI, GS_ARMOR }, { 0.7f, 0.7f, 0.6f } },     // Gauntlets
+    { 990204, { GS_STA, GS_SPI, GS_ARMOR }, { 0.7f, 0.7f, 0.6f } },     // Girdle
+    { 990205, { GS_STA, GS_STR, GS_ARMOR }, { 1.0f, 0.9f, 1.0f } },     // Legplates
+    { 990206, { GS_AGI, GS_STA, GS_ARMOR }, { 0.8f, 0.7f, 0.7f } },     // Sabatons
+    { 990207, { GS_INT, GS_STA, GS_ARMOR }, { 0.6f, 0.6f, 0.5f } },     // Bracers
+    { 990208, { GS_AGI, GS_STA, GS_ARMOR }, { 0.6f, 0.6f, 0.4f } },     // Cloak
+    { 990209, { GS_STA, GS_INT, GS_SPI },   { 0.7f, 0.6f, 0.6f } },     // Pendant
+    { 990210, { GS_STR, GS_AGI, GS_STA },   { 0.6f, 0.6f, 0.6f } },     // Signet
+    { 990211, { GS_AP, GS_HEAL, GS_STA },   { 1.0f, 1.0f, 0.5f } },     // Talisman
+};
+
+static uint32 const WILD_CARD_PACK = 990300;
+
+// (stat, amount) -> enchantment id, from SpellItemEnchantment.dbc's names.
+static std::map<uint8, std::map<uint32, uint32>> sGearEnchants;
+
+static void LoadGearEnchants()
+{
+    sGearEnchants.clear();
+    for (uint32 i = 0; i < sSpellItemEnchantmentStore.GetNumRows(); ++i)
+    {
+        SpellItemEnchantmentEntry const* enchant = sSpellItemEnchantmentStore.LookupEntry(i);
+        if (!enchant || !enchant->description[0] || enchant->description[0][0] != '+')
+            continue;
+        char const* name = enchant->description[0];
+        char* rest = nullptr;
+        unsigned long amount = strtoul(name + 1, &rest, 10);
+        if (!amount || !rest || *rest != ' ')
+            continue;
+        for (uint8 stat = 0; stat < MAX_GEAR_STAT; ++stat)
+            if (strcmp(rest + 1, GearStatNames[stat]) == 0)
+                sGearEnchants[stat].emplace(uint32(amount), enchant->ID);   // the first of each size
+    }
+}
+
+static GearPiece const* FindGearPiece(uint32 entry)
+{
+    for (GearPiece const& piece : GearPieces)
+        if (piece.entry == entry)
+            return &piece;
+    return nullptr;
+}
+
+// The enchantment for a stat at a level: the biggest one not over the target.
+static uint32 GearEnchant(uint8 stat, float weight, uint32 level)
+{
+    auto table = sGearEnchants.find(stat);
+    if (table == sGearEnchants.end() || table->second.empty())
+        return 0;
+    float target = weight * (1.0f + float(level) * 0.42f);
+    if (stat == GS_AP || stat == GS_HEAL)
+        target *= 2.0f;
+    if (stat == GS_ARMOR)
+        target *= 1.1f;
+    uint32 wanted = std::max<uint32>(1, uint32(target));
+    auto itr = table->second.upper_bound(wanted);
+    if (itr == table->second.begin())
+        return itr->second;
+    return std::prev(itr)->second;
+}
+
+static void ScaleGearItem(Player* player, Item* item, bool equipped)
+{
+    GearPiece const* piece = FindGearPiece(item->GetEntry());
+    if (!piece)
+        return;
+    for (uint8 i = 0; i < 3; ++i)
+    {
+        EnchantmentSlot slot = EnchantmentSlot(PROP_ENCHANTMENT_SLOT_0 + i);
+        uint32 wanted = GearEnchant(piece->stat[i], piece->weight[i], player->GetLevel());
+        if (!wanted || item->GetEnchantmentId(slot) == wanted)
+            continue;
+        if (equipped)
+            player->ApplyEnchantment(item, slot, false);
+        item->SetEnchantment(slot, wanted, 0, 0);
+        if (equipped)
+            player->ApplyEnchantment(item, slot, true);
+    }
+}
+
+// Every Wild Card piece the player carries or wears, to the player's level.
+static void ScaleGear(Player* player)
+{
+    for (uint8 i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; ++i)
+        if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, i))
+            ScaleGearItem(player, item, true);
+    for (uint8 i = INVENTORY_SLOT_ITEM_START; i < INVENTORY_SLOT_ITEM_END; ++i)
+        if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, i))
+            ScaleGearItem(player, item, false);
+    for (uint8 i = INVENTORY_SLOT_BAG_START; i < INVENTORY_SLOT_BAG_END; ++i)
+        if (Bag* bag = dynamic_cast<Bag*>(player->GetItemByPos(INVENTORY_SLOT_BAG_0, i)))
+            for (uint32 j = 0; j < bag->GetBagSize(); ++j)
+                if (Item* item = bag->GetItemByPos(uint8(j)))
+                    ScaleGearItem(player, item, false);
+}
+
+static void GivePack(Player* player)
+{
+    if (!player->StoreNewItemInBestSlots(WILD_CARD_PACK, 1))
+        Send(player, "WC~err~Your bags are full: no room for the Wild Card Pack.");
+}
+
+// The host's "a world boss now" (.wc champion): near them, whatever the timer.
+bool SummonChampion(Player* player, std::string& result)
+{
+    {
+        std::lock_guard<std::mutex> lock(sWorldLock);
+        sNextChampionAt = 1;    // due now
+        sChampion.Clear();
+        sChampionUntil = 0;
+    }
+    bool resting = player->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_RESTING);
+    if (resting)
+        player->RemoveFlag(PLAYER_FLAGS, PLAYER_FLAGS_RESTING);
+    bool combat = player->IsInCombat();
+    if (combat || player->GetLevel() < 10 || (player->GetMapId() != 0 && player->GetMapId() != 1))
+    {
+        result = "Stand out in the world (Eastern Kingdoms or Kalimdor), level 10 or more and out of combat.";
+        if (resting)
+            player->SetFlag(PLAYER_FLAGS, PLAYER_FLAGS_RESTING);
+        return false;
+    }
+    TryChampion(player);
+    if (resting)
+        player->SetFlag(PLAYER_FLAGS, PLAYER_FLAGS_RESTING);
+    std::lock_guard<std::mutex> lock(sWorldLock);
+    result = sChampion.IsEmpty() ? "The Champion couldn't appear here." : "A Wild Card Champion appears!";
+    return !sChampion.IsEmpty();
+}
+
 void OnCreatureCreated(Creature* creature)
 {
     // A respawn's SelectLevel set the base values again: take the old
@@ -1748,6 +2372,7 @@ void OnCreatureCreated(Creature* creature)
     creature->m_wildCardsHealthPct = 0.0f;
     creature->m_wildCardsDamagePct = 0.0f;
     ScaleCreature(creature);
+    RollGuardian(creature);
 }
 
 void OnCreatureCombat(Creature* creature)
@@ -1773,6 +2398,12 @@ void Sync(Player* player)
     SendState(player, *cards);
     SendOffer(player, *cards);
     cards->powerSent = false;   // resend the bars too
+    // Spells learned before the addon listened (a new Hero's starting
+    // abilities) go onto the bar now.
+    for (uint32 spellId : cards->pendingLearn)
+        if (SpellEntry const* spell = Spell(spellId))
+            Send(player, "WC~learn~" + std::to_string(spellId) + "~" + Clean(spell->SpellName[0]));
+    cards->pendingLearn.clear();
 }
 
 void Open(Player* player)
@@ -2336,6 +2967,28 @@ bool SetSetting(std::string const& key, std::string const& value, std::string& r
             ? "Both factions' cities are friendly to everyone (from each player's next login)."
             : "Factions are enemies again (from each player's next login).";
     }
+    else if (key == "hero")
+    {
+        sSettings.heroMode = number != 0.0;
+        saved = sSettings.heroMode ? "1" : "0";
+        result = sSettings.heroMode ? "New characters are Heroes: no classes, just cards." : "New characters pick a class again.";
+    }
+    else if (key == "guardians")
+    {
+        sSettings.guardianChance = std::min<uint32>(uint32(std::max(0.0, number)), 10000);
+        saved = std::to_string(sSettings.guardianChance);
+        result = sSettings.guardianChance ? "1 in " + saved + " creatures out in the world is a Card Guardian." : "No more Card Guardians.";
+    }
+    else if (key == "champions")
+    {
+        sSettings.championMinutes = std::min<uint32>(uint32(std::max(0.0, number)), 1440);
+        saved = std::to_string(sSettings.championMinutes);
+        {
+            std::lock_guard<std::mutex> lock(sWorldLock);
+            sNextChampionAt = sSettings.championMinutes ? time(nullptr) + time_t(sSettings.championMinutes) * 60 : 0;
+        }
+        result = sSettings.championMinutes ? "A Wild Card Champion appears every " + saved + " minutes." : "No more Wild Card Champions.";
+    }
     else if (key == "talents")
     {
         sSettings.talentCards = number != 0.0;
@@ -2380,6 +3033,9 @@ void SendSettings(Player* player)
     Send(player, "WC~setting~curse~" + std::to_string(sSettings.curseChance));
     Send(player, std::string("WC~setting~friendly~") + (sSettings.friendlyFactions ? "1" : "0"));
     Send(player, std::string("WC~setting~talents~") + (sSettings.talentCards ? "1" : "0"));
+    Send(player, std::string("WC~setting~hero~") + (sSettings.heroMode ? "1" : "0"));
+    Send(player, "WC~setting~guardians~" + std::to_string(sSettings.guardianChance));
+    Send(player, "WC~setting~champions~" + std::to_string(sSettings.championMinutes));
     Send(player, std::string("WC~setting~revive~") + (sSettings.friendRevive ? "1" : "0"));
     Send(player, std::string("WC~setting~scaling~") + (sSettings.instanceScaling ? "1" : "0"));
     Send(player, "WC~setting~difficulty~" + std::to_string(sSettings.difficulty));

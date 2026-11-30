@@ -216,6 +216,9 @@ void WorldSession::HandleCharCreateOpcode(WorldPackets::Character::CharCreate co
         }
     }
 
+    // Wild Cards: with Hero mode every character is a Hero (a warrior underneath).
+    const_cast<WorldPackets::Character::CharCreate&>(packet).class_ = WildCards::CreationClass(packet.class_);
+
     ChrClassesEntry const* classEntry = sChrClassesStore.LookupEntry(packet.class_);
     ChrRacesEntry const* raceEntry = sChrRacesStore.LookupEntry(packet.race);
 
