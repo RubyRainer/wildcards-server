@@ -27,6 +27,7 @@ class Unit;
 class Creature;
 class GameObject;
 class Group;
+struct Loot;
 
 namespace WildCards
 {
@@ -63,6 +64,7 @@ namespace WildCards
     void OnCreatureKilled(Creature* creature, Player* tap, Group* group);   // Unit::Kill
     bool OnGameObjectUse(Player* player, GameObject* object);               // true: handled (a Card Shrine)
     bool SummonChampion(Player* player, std::string& result);               // .wc champion: a world boss now
+    bool FillPackLoot(uint32 itemEntry, Loot& loot, Player* player);        // a Wild Card Pack opened: gear for the opener's level
 
     // ---- Player actions (`.wc` commands) ------------------------------------
     void Sync(Player* player);                          // resend everything to the addon

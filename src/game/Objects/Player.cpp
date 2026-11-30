@@ -7777,7 +7777,9 @@ void Player::SendLoot(ObjectGuid guid, LootType lootType, Player const* pVictim)
                         item->SetLootState(ITEM_LOOT_TEMPORARY);
                         break;
                     default:
-                        loot->FillLoot(item->GetEntry(), LootTemplates_Item, this, true, item->GetProto()->MaxMoneyLoot == 0);
+                        // Wild Cards: a Wild Card Pack holds gear for the opener's level.
+                        if (!WildCards::FillPackLoot(item->GetEntry(), *loot, this))
+                            loot->FillLoot(item->GetEntry(), LootTemplates_Item, this, true, item->GetProto()->MaxMoneyLoot == 0);
                         loot->GenerateMoneyLoot(item->GetProto()->MinMoneyLoot, item->GetProto()->MaxMoneyLoot);
                         item->SetLootState(ITEM_LOOT_CHANGED);
                         item->SetGeneratedLoot(true);

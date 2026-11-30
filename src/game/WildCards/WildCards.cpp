@@ -36,8 +36,8 @@
 #include "GameObject.h"
 #include "Group.h"
 #include "SQLStorages.h"
-#include "Bag.h"
 #include "Item.h"
+#include "LootMgr.h"
 
 #include <algorithm>
 #include <cmath>
@@ -258,8 +258,7 @@ struct PlayerCards
 
 static void ForgetCard(Player* player, struct AbilityTemplate const& ability);
 void TryChampion(Player* player);
-static void ScaleGear(Player* player);
-static void LoadGearEnchants();
+static void LoadPackGear();
 static void GivePack(Player* player);
 
 static PlayerCards* Cards(Player const* player)
@@ -1212,7 +1211,7 @@ void LoadFromDB()
         ++talents;
     }
 
-    LoadGearEnchants();
+    LoadPackGear();
 
     // The host's own settings for this world override the config file.
     if (std::unique_ptr<QueryResult> saved = CharacterDatabase.Query("SELECT `name`, `value` FROM `wildcards_settings`"))
@@ -1647,7 +1646,6 @@ void OnLevelChanged(Player* player, uint32 oldLevel)
     }
 
     ApplyStats(player, *cards);     // level-scaled stats (magic resistance)
-    ScaleGear(player);
     if (HeroMode() && player->GetClass() == CLASS_WARRIOR)
         EnsureHeroGear(player);
     if (cards->offerKind == OFFER_NONE)
@@ -1714,7 +1712,7 @@ void OnUpdate(Player* player, uint32 diff)
             ApplyStats(player, *cards);
             ApplySets(player, *cards);
         }
-        ScaleGear(player);
+
     }
 
     if (cards->powerTimer > diff)
@@ -2207,121 +2205,112 @@ void TryChampion(Player* player)
 }
 
 // ============================================================================
-// Wild Card gear: stats that grow with the wearer
+// Wild Card Packs: real gear for the opener's level
 // ============================================================================
-// Twelve pieces (migration 20261130130000) carry no stats of their own: the
-// server puts the game's own "+N Stamina"-style enchantments on their three
-// property slots for the owner's level and raises them as the owner levels.
-
-enum GearStat : uint8 { GS_STR, GS_AGI, GS_STA, GS_INT, GS_SPI, GS_ARMOR, GS_AP, GS_HEAL, MAX_GEAR_STAT };
-static char const* const GearStatNames[MAX_GEAR_STAT] = { "Strength", "Agility", "Stamina", "Intellect", "Spirit", "Armor", "Attack Power", "Healing Spells" };
-
-struct GearPiece
-{
-    uint32 entry;
-    uint8  stat[3];
-    float  weight[3];
-};
-
-static GearPiece const GearPieces[] =
-{
-    { 990200, { GS_STA, GS_INT, GS_ARMOR }, { 1.0f, 0.8f, 0.9f } },     // Helm
-    { 990201, { GS_STA, GS_STR, GS_ARMOR }, { 0.8f, 0.8f, 0.8f } },     // Pauldrons
-    { 990202, { GS_STA, GS_AGI, GS_ARMOR }, { 1.1f, 0.9f, 1.0f } },     // Breastplate
-    { 990203, { GS_STR, GS_AGI, GS_ARMOR }, { 0.7f, 0.7f, 0.6f } },     // Gauntlets
-    { 990204, { GS_STA, GS_SPI, GS_ARMOR }, { 0.7f, 0.7f, 0.6f } },     // Girdle
-    { 990205, { GS_STA, GS_STR, GS_ARMOR }, { 1.0f, 0.9f, 1.0f } },     // Legplates
-    { 990206, { GS_AGI, GS_STA, GS_ARMOR }, { 0.8f, 0.7f, 0.7f } },     // Sabatons
-    { 990207, { GS_INT, GS_STA, GS_ARMOR }, { 0.6f, 0.6f, 0.5f } },     // Bracers
-    { 990208, { GS_AGI, GS_STA, GS_ARMOR }, { 0.6f, 0.6f, 0.4f } },     // Cloak
-    { 990209, { GS_STA, GS_INT, GS_SPI },   { 0.7f, 0.6f, 0.6f } },     // Pendant
-    { 990210, { GS_STR, GS_AGI, GS_STA },   { 0.6f, 0.6f, 0.6f } },     // Signet
-    { 990211, { GS_AP, GS_HEAL, GS_STA },   { 1.0f, 1.0f, 0.5f } },     // Talisman
-};
+// Creatures drop a Wild Card Pack now and then (and Champions and Guardians
+// hand them out). Opening one fills its loot with two or three random pieces
+// of the game's own gear, greens mostly, now and then a blue, rarely an epic,
+// that the opener can use at their level now.
 
 static uint32 const WILD_CARD_PACK = 990300;
 
-// (stat, amount) -> enchantment id, from SpellItemEnchantment.dbc's names.
-static std::map<uint8, std::map<uint32, uint32>> sGearEnchants;
+// Gear a Hero can use, by required level (1-60) and quality (0 green, 1 blue, 2 epic).
+static std::vector<uint32> sPackGear[61][3];
 
-static void LoadGearEnchants()
+static bool IsPackGear(ItemPrototype const& proto)
 {
-    sGearEnchants.clear();
-    for (uint32 i = 0; i < sSpellItemEnchantmentStore.GetNumRows(); ++i)
+    if (proto.Class != ITEM_CLASS_WEAPON && proto.Class != ITEM_CLASS_ARMOR)
+        return false;
+    if (proto.Quality < ITEM_QUALITY_UNCOMMON || proto.Quality > ITEM_QUALITY_EPIC)
+        return false;
+    if (proto.RequiredLevel < 1 || proto.RequiredLevel > 60 || !proto.ItemLevel)
+        return false;
+    if (proto.InventoryType == INVTYPE_NON_EQUIP || proto.InventoryType == INVTYPE_BODY || proto.InventoryType == INVTYPE_TABARD
+        || proto.InventoryType == INVTYPE_AMMO || proto.InventoryType == INVTYPE_QUIVER || proto.InventoryType == INVTYPE_BAG)
+        return false;
+    if (proto.Class == ITEM_CLASS_WEAPON && (proto.SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE || proto.SubClass == ITEM_SUBCLASS_WEAPON_MISC
+        || proto.SubClass == ITEM_SUBCLASS_WEAPON_EXOTIC || proto.SubClass == ITEM_SUBCLASS_WEAPON_EXOTIC2 || proto.SubClass == ITEM_SUBCLASS_WEAPON_SPEAR))
+        return false;
+    if (proto.Class == ITEM_CLASS_ARMOR && (proto.SubClass == ITEM_SUBCLASS_ARMOR_BUCKLER || proto.SubClass == ITEM_SUBCLASS_ARMOR_LIBRAM
+        || proto.SubClass == ITEM_SUBCLASS_ARMOR_IDOL || proto.SubClass == ITEM_SUBCLASS_ARMOR_TOTEM))
+        return false;
+    // Heroes are warriors underneath: no other class's set pieces.
+    if (proto.AllowableClass != uint32(-1) && !(proto.AllowableClass & 1))
+        return false;
+    if (proto.StartQuest || proto.Duration || proto.Area || proto.HasExtraFlag(ITEM_EXTRA_NOT_OBTAINABLE) || proto.Bonding == BIND_QUEST_ITEM)
+        return false;
+    std::string name = proto.Name1 ? proto.Name1 : "";
+    for (char const* word : { "Monster", "Test", "test", "Deprecated", "OLD", "[PH]", "QA", "DEBUG", "Unused" })
+        if (name.find(word) != std::string::npos)
+            return false;
+    return !name.empty();
+}
+
+static void LoadPackGear()
+{
+    for (auto& level : sPackGear)
+        for (auto& quality : level)
+            quality.clear();
+    uint32 count = 0;
+    for (auto const& itr : sObjectMgr.GetItemPrototypeMap())
     {
-        SpellItemEnchantmentEntry const* enchant = sSpellItemEnchantmentStore.LookupEntry(i);
-        if (!enchant || !enchant->description[0] || enchant->description[0][0] != '+')
+        ItemPrototype const& proto = itr.second;
+        if (!IsPackGear(proto))
             continue;
-        char const* name = enchant->description[0];
-        char* rest = nullptr;
-        unsigned long amount = strtoul(name + 1, &rest, 10);
-        if (!amount || !rest || *rest != ' ')
-            continue;
-        for (uint8 stat = 0; stat < MAX_GEAR_STAT; ++stat)
-            if (strcmp(rest + 1, GearStatNames[stat]) == 0)
-                sGearEnchants[stat].emplace(uint32(amount), enchant->ID);   // the first of each size
+        sPackGear[proto.RequiredLevel][proto.Quality - ITEM_QUALITY_UNCOMMON].push_back(itr.first);
+        ++count;
     }
+    sLog.Out(LOG_BASIC, LOG_LVL_MINIMAL, ">> Wild Cards: %u pieces of gear can come out of Wild Card Packs.", count);
 }
 
-static GearPiece const* FindGearPiece(uint32 entry)
+// A random piece the player can use now (required level within 5 of theirs).
+static uint32 RandomPackPiece(Player const* player, std::set<uint32> const& slotsTaken, std::set<uint32>& slots)
 {
-    for (GearPiece const& piece : GearPieces)
-        if (piece.entry == entry)
-            return &piece;
-    return nullptr;
-}
-
-// The enchantment for a stat at a level: the biggest one not over the target.
-static uint32 GearEnchant(uint8 stat, float weight, uint32 level)
-{
-    auto table = sGearEnchants.find(stat);
-    if (table == sGearEnchants.end() || table->second.empty())
-        return 0;
-    float target = weight * (1.0f + float(level) * 0.42f);
-    if (stat == GS_AP || stat == GS_HEAL)
-        target *= 2.0f;
-    if (stat == GS_ARMOR)
-        target *= 1.1f;
-    uint32 wanted = std::max<uint32>(1, uint32(target));
-    auto itr = table->second.upper_bound(wanted);
-    if (itr == table->second.begin())
-        return itr->second;
-    return std::prev(itr)->second;
-}
-
-static void ScaleGearItem(Player* player, Item* item, bool equipped)
-{
-    GearPiece const* piece = FindGearPiece(item->GetEntry());
-    if (!piece)
-        return;
-    for (uint8 i = 0; i < 3; ++i)
+    uint32 level = std::max<uint32>(1, std::min<uint32>(player->GetLevel(), 60));
+    uint32 roll = urand(1, 100);
+    int quality = roll <= 4 ? 2 : (roll <= 28 ? 1 : 0);
+    for (int q = quality; q >= 0; --q)
     {
-        EnchantmentSlot slot = EnchantmentSlot(PROP_ENCHANTMENT_SLOT_0 + i);
-        uint32 wanted = GearEnchant(piece->stat[i], piece->weight[i], player->GetLevel());
-        if (!wanted || item->GetEnchantmentId(slot) == wanted)
-            continue;
-        if (equipped)
-            player->ApplyEnchantment(item, slot, false);
-        item->SetEnchantment(slot, wanted, 0, 0);
-        if (equipped)
-            player->ApplyEnchantment(item, slot, true);
+        for (uint32 spread = 5; spread <= 15; spread += 5)
+        {
+            std::vector<uint32> candidates;
+            uint32 low = level > spread ? level - spread : 1;
+            for (uint32 l = low; l <= level; ++l)
+                for (uint32 entry : sPackGear[l][q])
+                {
+                    ItemPrototype const* proto = sObjectMgr.GetItemPrototype(entry);
+                    if (!proto || slotsTaken.count(proto->InventoryType))
+                        continue;
+                    if (proto->AllowableRace != uint32(-1) && !(proto->AllowableRace & player->GetRaceMask()))
+                        continue;
+                    candidates.push_back(entry);
+                }
+            if (!candidates.empty())
+            {
+                uint32 entry = candidates[urand(0, candidates.size() - 1)];
+                if (ItemPrototype const* proto = sObjectMgr.GetItemPrototype(entry))
+                    slots.insert(proto->InventoryType);
+                return entry;
+            }
+        }
     }
+    return 0;
 }
 
-// Every Wild Card piece the player carries or wears, to the player's level.
-static void ScaleGear(Player* player)
+bool FillPackLoot(uint32 itemEntry, Loot& loot, Player* player)
 {
-    for (uint8 i = EQUIPMENT_SLOT_START; i < EQUIPMENT_SLOT_END; ++i)
-        if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, i))
-            ScaleGearItem(player, item, true);
-    for (uint8 i = INVENTORY_SLOT_ITEM_START; i < INVENTORY_SLOT_ITEM_END; ++i)
-        if (Item* item = player->GetItemByPos(INVENTORY_SLOT_BAG_0, i))
-            ScaleGearItem(player, item, false);
-    for (uint8 i = INVENTORY_SLOT_BAG_START; i < INVENTORY_SLOT_BAG_END; ++i)
-        if (Bag* bag = dynamic_cast<Bag*>(player->GetItemByPos(INVENTORY_SLOT_BAG_0, i)))
-            for (uint32 j = 0; j < bag->GetBagSize(); ++j)
-                if (Item* item = bag->GetItemByPos(uint8(j)))
-                    ScaleGearItem(player, item, false);
+    if (itemEntry != WILD_CARD_PACK || !player)
+        return false;
+    loot.clear();
+    uint32 count = urand(1, 100) <= 40 ? 3 : 2;
+    std::set<uint32> slots;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        std::set<uint32> taken = slots;
+        if (uint32 entry = RandomPackPiece(player, taken, slots))
+            loot.AddItem(LootStoreItem(entry, 100.0f, 0, 0, 1, 1));
+    }
+    return true;
 }
 
 static void GivePack(Player* player)
