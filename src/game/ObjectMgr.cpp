@@ -10761,7 +10761,8 @@ void ObjectMgr::LoadTrainers(char const* tableName, bool isTemplates)
 
 void ObjectMgr::LoadTrainerTemplates()
 {
-    LoadTrainers("npc_trainer_template", true);
+    // Wild Cards: the class realm's class trainers teach their class spells again.
+    LoadTrainers(WildCards::TrainerTable(true), true);
 
     // post loading check
     std::set<uint32> trainer_ids;

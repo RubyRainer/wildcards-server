@@ -1670,6 +1670,7 @@ void World::SetInitialWorldSettings()
     sObjectMgr.LoadVendors();                               // must be after load CreatureTemplate, VendorTemplate, and ItemTemplate
 
     sLog.Out(LOG_BASIC, LOG_LVL_MINIMAL, "Loading Trainers...");
+    WildCards::PrepareClassRealm();                         // Wild Cards: the class realm's classes, before the trainers
     sObjectMgr.LoadTrainerTemplates();                      // must be after load CreatureTemplate
     sObjectMgr.LoadTrainers();                              // must be after load CreatureTemplate, TrainerTemplate
 

@@ -3376,6 +3376,12 @@ DynamicRespawn.PlayersMaxLevelDiff = 0
 #        Percent chance that a stat card is cursed: a bigger upside paid for with another stat.
 #        Default:     10
 #
+#    WildCards.ClassRealm
+#        1 on the class realm (Wild Cards: Classes): classes as in the original game, trainers teach
+#        class spells, and level ups deal each class's own brand-new spells, own talents and stat
+#        cards. Run it as a second world server with its own RealmID, port and characters database.
+#        Default:     0
+#
 #    WildCards.HeroMode
 #        No classes: every new character is a Hero (a warrior underneath, shown as Hero) with
 #        every weapon and armor and two random starting cards.
@@ -3427,6 +3433,7 @@ WildCards.RerollEvery = 5
 WildCards.BanishesAtStart = 1
 WildCards.BanishEvery = 10
 WildCards.CurseChance = 10
+WildCards.ClassRealm = 0
 WildCards.HeroMode = 1
 WildCards.TalentCards = 1
 WildCards.FriendRevive = 1

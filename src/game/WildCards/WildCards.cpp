@@ -39,6 +39,7 @@
 #include "SQLStorages.h"
 #include "Item.h"
 #include "LootMgr.h"
+#include "Pet.h"
 
 #include <algorithm>
 #include <atomic>
@@ -236,6 +237,17 @@ struct QuestPick
 static std::unordered_map<uint32, QuestPick> sQuestPicks;
 static uint8 const KIND_CUSTOM = 2;
 static uint8 const KIND_EVOLUTION = 4;
+// The class realm's brand-new class spells (tools/build-class-spells.py):
+// dealt only there, only to their own class.
+static uint8 const KIND_CLASS_SPELL = 5;
+static uint8 const KIND_CLASS_ULTIMATE = 6;
+static uint32 const CLASS_SPELL_FIRST = 61000;     // the spells and their helpers
+static uint32 const CLASS_SPELL_LAST = 63999;
+
+static bool IsClassSpellCard(uint8 kind)
+{
+    return kind == KIND_CLASS_SPELL || kind == KIND_CLASS_ULTIMATE;
+}
 
 struct OwnedAbility
 {
@@ -474,6 +486,39 @@ static AbilityTemplate const* FindAbilityForCommand(uint32 spellOrCardId)
     return FindAbility(spellOrCardId);
 }
 
+// The card kind letter the addon shows: a ability, r racial, c Wild Card,
+// e evolution, t talent, k class spell, x class ultimate.
+static char const* KindLetter(AbilityTemplate const* ability)
+{
+    if (!ability)
+        return "a";
+    if (ability->talent)
+        return "t";
+    switch (ability->kind)
+    {
+        case 1: return "r";
+        case KIND_CUSTOM: return "c";
+        case KIND_EVOLUTION: return "e";
+        case KIND_CLASS_SPELL: return "k";
+        case KIND_CLASS_ULTIMATE: return "x";
+        default: return "a";
+    }
+}
+
+// Whether a card belongs to this realm, for this player. The class realm deals
+// only the player's own class's new spells and its own class's talents; the
+// Wild Cards realm deals everything else.
+static bool InThisRealm(Player const* player, AbilityTemplate const& ability)
+{
+    if (ClassRealm())
+    {
+        if (ability.talent)
+            return ability.classId == player->GetClass();
+        return IsClassSpellCard(ability.kind) && ability.classId == player->GetClass();
+    }
+    return !IsClassSpellCard(ability.kind);
+}
+
 static uint8 RollRarity()
 {
     uint32 roll = urand(1, 100);
@@ -679,7 +724,7 @@ static std::string OptionLine(Player const* player, uint32 index, Option const& 
              << (spell ? spell->SpellIconID : 0) << "~" << (spell ? spell->School : 0) << "~"
              << (spell ? spell->powerType : 0) << "~" << (spell ? spell->manaCost : 0) << "~"
              << Clean(spell ? spell->SpellName[0] : "Unknown") << "~" << (ranks ? ranks->size() : 0) << "~"
-             << (ability && ability->kind == KIND_EVOLUTION ? "e" : ability && ability->kind == KIND_CUSTOM ? "c" : ability && ability->kind == 1 ? "r" : "a");
+             << (ranks ? "a" : KindLetter(ability));
     }
     else
     {
@@ -757,13 +802,13 @@ void SendBook(Player* player)
     for (AbilityTemplate const& ability : sAbilities)
     {
         SpellEntry const* spell = Spell(ability.firstSpell);
-        if (!spell)
+        if (!spell || !InThisRealm(player, ability))
             continue;
         std::ostringstream line;
         line << "WC~bk~" << ability.cardId << "~" << ability.firstSpell << "~" << uint32(ability.classId) << "~"
              << spell->SpellIconID << "~" << uint32(ability.rarity) << "~" << ability.minLevel << "~"
              << Clean(spell->SpellName[0]) << "~"
-             << (ability.talent ? "t" : ability.kind == 1 ? "r" : ability.kind == KIND_CUSTOM ? "c" : ability.kind == KIND_EVOLUTION ? "e" : "a");
+             << KindLetter(&ability);
         Send(player, line.str());
     }
     Send(player, "WC~book~end");
@@ -822,15 +867,20 @@ static int PickWeighted(std::vector<Candidate> const& candidates, std::vector<bo
 
 // Cards the player could be dealt now, split into new abilities and rank-ups.
 static void AbilityCandidates(Player const* player, PlayerCards const& cards, std::set<uint32> const& exclude,
-                              std::vector<Candidate>& fresh, std::vector<Candidate>& rankUps)
+                              std::vector<Candidate>& fresh, std::vector<Candidate>& rankUps, bool withUltimates = false)
 {
     uint32 level = player->GetLevel();
     // A Hero has no class: no class's cards are favoured, and cards that need
     // a class's stance, form, pet or totem are never dealt.
-    uint8 playerClass = sSettings.heroMode ? 0 : player->GetClass();
+    uint8 playerClass = HeroMode() ? 0 : player->GetClass();
     for (AbilityTemplate const& ability : sAbilities)
     {
         if (ability.talent || exclude.count(ability.cardId) || cards.banished.count(ability.cardId))
+            continue;
+        if (!InThisRealm(player, ability))
+            continue;
+        // Class ultimates come in their own offers (DealUltimateOffer).
+        if (ability.kind == KIND_CLASS_ULTIMATE && !withUltimates)
             continue;
         if (ability.classOnly && ability.classId != playerClass)
             continue;
@@ -883,10 +933,12 @@ static void TalentCandidates(Player const* player, PlayerCards const& cards, std
                              uint32 levelBonus, uint8 minRow, std::vector<Candidate>& out)
 {
     uint32 level = player->GetLevel() + levelBonus;
-    uint8 playerClass = sSettings.heroMode ? 0 : player->GetClass();
+    uint8 playerClass = HeroMode() ? 0 : player->GetClass();
     for (AbilityTemplate const& ability : sAbilities)
     {
         if (!ability.talent || ability.row < minRow || ability.minLevel > level)
+            continue;
+        if (!InThisRealm(player, ability))
             continue;
         if (exclude.count(ability.cardId) || cards.banished.count(ability.cardId))
             continue;
@@ -935,6 +987,31 @@ static bool DealTalentOffer(Player const* player, PlayerCards& cards)
 static bool DealUltimateOffer(Player const* player, PlayerCards& cards)
 {
     cards.offer.clear();
+    if (ClassRealm())
+    {
+        // The class's own ultimates (new, or a rank up the level allows),
+        // always dealt, then its top talents to fill the offer.
+        std::vector<Candidate> fresh, rankUps, ultimates, talents;
+        AbilityCandidates(player, cards, {}, fresh, rankUps, true);
+        for (std::vector<Candidate> const* list : { &fresh, &rankUps })
+            for (Candidate const& candidate : *list)
+                if (AbilityTemplate const* ability = FindAbility(candidate.cardId))
+                    if (ability->kind == KIND_CLASS_ULTIMATE)
+                        ultimates.push_back(candidate);
+        for (Candidate const& candidate : ultimates)
+            cards.offer.push_back(AbilityOption(candidate));
+        if (sSettings.talentCards)
+        {
+            TalentCandidates(player, cards, {}, 10, 3, talents);
+            if (talents.size() < 2)
+                TalentCandidates(player, cards, {}, 10, 0, talents);
+        }
+        FillOffer(cards, talents, std::max<uint32>(std::max<uint32>(1, sSettings.cardsPerOffer), uint32(ultimates.size())));
+        for (Option& option : cards.offer)
+            option.rarity = RARITY_LEGENDARY;
+        cards.offerKind = cards.offer.empty() ? OFFER_NONE : OFFER_ULTIMATE;
+        return !cards.offer.empty();
+    }
     std::vector<Candidate> pool, fresh, rankUps;
     if (sSettings.talentCards)
         TalentCandidates(player, cards, {}, 10, 3, pool);
@@ -1064,11 +1141,26 @@ static bool DealPackOffer(Player const* player, PlayerCards& cards, uint8 tier)
     return true;
 }
 
-static Option StatOption(uint32 level, std::set<uint8>& used)
+// On the class realm each class has only its own resource: no Rage Pool card
+// for a mage, no Mana Pool card for a rogue.
+static bool StatFitsClass(StatTemplate const& stat, uint8 playerClass)
+{
+    if (!ClassRealm() || !playerClass)
+        return true;
+    switch (stat.id)
+    {
+        case 30: return playerClass != CLASS_WARRIOR && playerClass != CLASS_ROGUE;           // Mana Pool
+        case 31: return playerClass == CLASS_WARRIOR || playerClass == CLASS_DRUID;           // Rage Pool
+        case 32: return playerClass == CLASS_ROGUE || playerClass == CLASS_DRUID;             // Energy Pool
+        default: return true;
+    }
+}
+
+static Option StatOption(uint32 level, std::set<uint8>& used, uint8 playerClass = 0)
 {
     std::vector<StatTemplate const*> choices;
     for (StatTemplate const& stat : StatList)
-        if (!used.count(stat.id))
+        if (!used.count(stat.id) && StatFitsClass(stat, playerClass))
             choices.push_back(&stat);
     StatTemplate const* stat = choices.empty() ? &StatList[0] : choices[urand(0, choices.size() - 1)];
     used.insert(stat->id);
@@ -1084,7 +1176,7 @@ static Option StatOption(uint32 level, std::set<uint8>& used)
     {
         std::vector<StatTemplate const*> downsides;
         for (StatTemplate const& other : StatList)
-            if (other.curse && other.id != stat->id)
+            if (other.curse && other.id != stat->id && StatFitsClass(other, playerClass))
                 downsides.push_back(&other);
         if (!downsides.empty())
         {
@@ -1103,7 +1195,7 @@ static bool DealStatOffer(Player const* player, PlayerCards& cards)
     std::set<uint8> used;
     uint32 count = std::max<uint32>(1, sSettings.cardsPerOffer);
     for (uint32 i = 0; i < count; ++i)
-        cards.offer.push_back(StatOption(player->GetLevel(), used));
+        cards.offer.push_back(StatOption(player->GetLevel(), used, player->GetClass()));
     cards.offerKind = OFFER_STAT;
     return true;
 }
@@ -1127,7 +1219,8 @@ static void DealNext(Player* player, PlayerCards& cards)
         // Nothing left to learn at this level: turn the pick into a stat pick.
         --cards.abilityPicks;
         ++cards.statPicks;
-        Send(player, "WC~picked~No new abilities to learn right now: you get a stat card instead.");
+        Send(player, ClassRealm() ? "WC~picked~No new class spells or ranks to learn at this level: you get a stat card instead."
+                                  : "WC~picked~No new abilities to learn right now: you get a stat card instead.");
     }
     while (cards.talentPicks > 0)
     {
@@ -1265,7 +1358,7 @@ void LoadFromDB()
     sSettings.friendRevive    = sConfig.GetBoolDefault("WildCards.FriendRevive", true);
     sSettings.instanceScaling = sConfig.GetBoolDefault("WildCards.InstanceScaling", true);
     sSettings.difficulty      = std::min<uint32>(std::max<int32>(sConfig.GetIntDefault("WildCards.Difficulty", 100), 50), 200);
-    sSettings.heroMode        = sConfig.GetBoolDefault("WildCards.HeroMode", true);
+    sSettings.heroMode        = sConfig.GetBoolDefault("WildCards.HeroMode", true) && !ClassRealm();
     sSettings.guardianChance  = std::max<int32>(sConfig.GetIntDefault("WildCards.GuardianChance", 150), 0);
     sSettings.championMinutes = std::max<int32>(sConfig.GetIntDefault("WildCards.ChampionMinutes", 90), 0);
     sSettings.teamCards       = sConfig.GetBoolDefault("WildCards.TeamCards", true);
@@ -1447,6 +1540,193 @@ bool HeroMode()
 uint8 CreationClass(uint8 requested)
 {
     return HeroMode() ? uint8(CLASS_WARRIOR) : requested;
+}
+
+// ============================================================================
+// Wild Cards: Classes (the class realm)
+// ============================================================================
+// A second world server (mangosd-classes.conf: RealmID 2, its own characters
+// database, WildCards.ClassRealm = 1) shares the world database with the Wild
+// Cards realm. There, classes are as in the original game: trainers teach
+// class spells, each class keeps its own resource and starting spells, and
+// level ups deal the class's own brand-new spells (card kinds 5 and 6), its
+// own talents and stat cards. The world data the Wild Cards realm changed is
+// put back in memory at startup (PrepareClassRealm), from tables migration
+// 20261203100001 filled from the original world.
+
+bool ClassRealm()
+{
+    static bool const classRealm = sConfig.GetBoolDefault("WildCards.ClassRealm", false);
+    return classRealm;
+}
+
+char const* TrainerTable(bool templates)
+{
+    if (!ClassRealm())
+        return templates ? "npc_trainer_template" : "npc_trainer";
+    return templates
+        ? "(SELECT * FROM `npc_trainer_template` UNION ALL SELECT * FROM `wildcards_class_npc_trainer_template`) AS `trainers`"
+        : "npc_trainer";
+}
+
+void PrepareClassRealm()
+{
+    if (!ClassRealm())
+        return;
+
+    // Class trainers get their trainer templates and trainer flags back.
+    uint32 trainers = 0;
+    if (std::unique_ptr<QueryResult> result = WorldDatabase.Query(
+            "SELECT `entry`, `patch`, `trainer_id`, `npc_flags` FROM `wildcards_class_trainer_creature` ORDER BY `entry`, `patch`"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            if (f[1].GetUInt32() > sWorld.GetWowPatch())
+                continue;
+            if (CreatureInfo* info = const_cast<CreatureInfo*>(sObjectMgr.GetCreatureTemplate(f[0].GetUInt32())))
+            {
+                info->trainer_id = f[2].GetUInt32();
+                info->npc_flags = f[3].GetUInt32();
+                ++trainers;
+            }
+        } while (result->NextRow());
+    }
+
+    // Starting spells and action bars as in the original game (warriors start
+    // with Battle Stance and Heroic Strike again).
+    if (std::unique_ptr<QueryResult> result = WorldDatabase.Query("SELECT `race`, `class`, `spell` FROM `wildcards_class_create_spell`"))
+    {
+        do
+        {
+            Field* f = result->Fetch();
+            if (PlayerInfo* info = const_cast<PlayerInfo*>(sObjectMgr.GetPlayerInfo(f[0].GetUInt32(), f[1].GetUInt32())))
+                if (std::find(info->spell.begin(), info->spell.end(), f[2].GetUInt32()) == info->spell.end())
+                    info->spell.push_back(f[2].GetUInt32());
+        } while (result->NextRow());
+    }
+    if (std::unique_ptr<QueryResult> result = WorldDatabase.Query(
+            "SELECT `race`, `class`, `button`, `action`, `type` FROM `wildcards_class_create_action` ORDER BY `race`, `class`, `button`"))
+    {
+        std::set<PlayerInfo*> cleared;
+        do
+        {
+            Field* f = result->Fetch();
+            PlayerInfo* info = const_cast<PlayerInfo*>(sObjectMgr.GetPlayerInfo(f[0].GetUInt32(), f[1].GetUInt32()));
+            if (!info)
+                continue;
+            if (cleared.insert(info).second)
+                info->action.clear();
+            info->action.push_back(PlayerCreateInfoAction(f[2].GetUInt8(), f[3].GetUInt32(), f[4].GetUInt8()));
+        } while (result->NextRow());
+    }
+
+    // Warriors and rogues have no mana here.
+    for (uint8 cls : { uint8(CLASS_WARRIOR), uint8(CLASS_ROGUE) })
+        if (PlayerClassInfo const* info = sObjectMgr.GetPlayerClassInfo(cls))
+            if (info->levelInfo)
+                for (uint32 level = 0; level < sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL); ++level)
+                    info->levelInfo[level].basemana = 0;
+
+    sLog.Out(LOG_BASIC, LOG_LVL_MINIMAL, ">> Wild Cards: this is the class realm (%u class trainers back).", trainers);
+}
+
+// A new character on the class realm starts with its class's level 1 spell.
+static void DealStartingClassSpell(Player* player, PlayerCards& cards)
+{
+    for (AbilityTemplate const& ability : sAbilities)
+    {
+        if (ability.kind != KIND_CLASS_SPELL || ability.classId != player->GetClass() || ability.minLevel > 1)
+            continue;
+        LearnAbility(player, cards, ability.cardId, ability.firstSpell);
+        cards.pendingLearn.push_back(ability.firstSpell);
+        return;
+    }
+}
+
+// ---- Class spells the server finishes in code --------------------------------
+
+static uint32 const RADIANT_CHARGE = 61150;    // first ranks (tools/build-class-spells.py)
+static uint32 const SMOKE_STEP = 61310;
+static uint32 const ECLIPSE = 61370;
+static uint32 const PENANCE_BEAM = 61430;
+static uint32 const PACK_HOWL = 61230;
+static uint32 const SHADOW_TWIN = 990601;      // the creature Shadow Twin summons
+static uint32 const HELPER_OFFSET = 1000;      // a class spell's helper: its id + 1000
+static uint32 const HELPER2_OFFSET = 2000;     // and a second helper: + 2000
+
+static uint32 FirstRank(uint32 spellId)
+{
+    uint32 first = sSpellMgr.GetFirstSpellInChain(spellId);
+    return first ? first : spellId;
+}
+
+// Next to a unit: in front of it (toward `from`), or behind it.
+static void TeleportBeside(Unit* mover, Unit* target, bool behind)
+{
+    float angle = behind ? target->GetOrientation() + M_PI_F : target->GetAngle(mover);
+    float x, y, z;
+    target->GetNearPoint(mover, x, y, z, mover->GetObjectBoundingRadius(), 1.0f, angle);
+    float facing = std::atan2(target->GetPositionY() - y, target->GetPositionX() - x);
+    mover->NearTeleportTo(x, y, z, facing, TELE_TO_NOT_LEAVE_COMBAT | TELE_TO_NOT_UNSUMMON_PET | TELE_TO_SPELL);
+}
+
+bool DummyEffect(Unit* caster, Unit* target, uint32 spellId)
+{
+    if (!caster || !target || spellId < CLASS_SPELL_FIRST || spellId > CLASS_SPELL_LAST)
+        return false;
+    uint32 first = FirstRank(spellId);
+    if (first == SMOKE_STEP || first == ECLIPSE)
+    {
+        if (target != caster)
+            TeleportBeside(caster, target, true);
+        return true;
+    }
+    if (first == PACK_HOWL)
+    {
+        // The pet's share, when there is a pet.
+        if (Pet* pet = caster->GetPet())
+            caster->CastSpell(pet, spellId + HELPER_OFFSET, true);
+        return true;
+    }
+    if (first == RADIANT_CHARGE)
+    {
+        if (target != caster)
+            TeleportBeside(caster, target, false);
+        bool hostile = caster->IsValidAttackTarget(target);
+        caster->CastSpell(target, spellId + (hostile ? HELPER_OFFSET : HELPER2_OFFSET), true);
+        return true;
+    }
+    return false;
+}
+
+uint32 CastSwap(Player* caster, uint32 spellId, Unit* target)
+{
+    if (!ClassRealm() || spellId < CLASS_SPELL_FIRST || spellId > CLASS_SPELL_LAST || !caster)
+        return 0;
+    if (FirstRank(spellId) != PENANCE_BEAM)
+        return 0;
+    // On an ally (or yourself, or nothing selected) the beam heals.
+    if (!target || target == caster || !caster->IsValidAttackTarget(target))
+        return spellId + HELPER_OFFSET;
+    return 0;
+}
+
+bool HasOwnLook(uint32 spellId)
+{
+    return spellId >= CLASS_SPELL_FIRST && spellId <= CLASS_SPELL_LAST;
+}
+
+void OnSummoned(Unit* caster, Creature* summon, uint32 spellId)
+{
+    if (!caster || !summon || spellId < CLASS_SPELL_FIRST || spellId > CLASS_SPELL_LAST)
+        return;
+    if (summon->GetEntry() == SHADOW_TWIN)
+    {
+        // A copy of its caster's own body.
+        summon->SetNativeDisplayId(caster->GetNativeDisplayId());
+        summon->SetDisplayId(caster->GetNativeDisplayId());
+    }
 }
 
 static void EnsureHeroGear(Player* player)
@@ -1708,6 +1988,8 @@ void OnLogin(Player* player)
         else if (fresh && level == 1)
             DealStartingAbilities(player, *cards, 2);
     }
+    else if (ClassRealm() && fresh && level == 1)
+        DealStartingClassSpell(player, *cards);
 
     // The spells are the character's own; relearn any the spell book lost.
     for (auto const& itr : cards->abilities)
@@ -1926,6 +2208,8 @@ void OnUpdate(Player* player, uint32 diff)
 
     }
 
+    if (ClassRealm())
+        return;     // one resource per class: the game's own bar shows it
     if (cards->powerTimer > diff)
     {
         cards->powerTimer -= diff;
@@ -1952,7 +2236,8 @@ void OnUpdate(Player* player, uint32 diff)
 
 bool HasAllPowers(Unit const* unit)
 {
-    return sSettings.enabled && unit && unit->IsPlayer();
+    // On the class realm every class keeps its own resource.
+    return sSettings.enabled && !ClassRealm() && unit && unit->IsPlayer();
 }
 
 bool FriendlyFactions()
@@ -1979,7 +2264,14 @@ float GoldMultiplier(Player const* player)
 
 float LifestealFraction(Player const* player)
 {
-    return std::max(0.0f, std::min(StatTotal(Cards(player), 42), 20.0f)) / 100.0f;
+    float percent = std::max(0.0f, std::min(StatTotal(Cards(player), 42), 20.0f));
+    // Class spells that heal you for part of the damage you deal keep the
+    // percent in a dummy aura's amount (Bloodroar, Doom Crown).
+    if (player && ClassRealm())
+        for (Aura* aura : player->GetAurasByType(SPELL_AURA_DUMMY))
+            if (aura->GetId() >= CLASS_SPELL_FIRST && aura->GetId() <= CLASS_SPELL_LAST)
+                percent += std::max(0.0f, aura->GetModifier()->m_amount);
+    return percent / 100.0f;
 }
 
 float CooldownReduction(Player const* player)
@@ -2917,7 +3209,9 @@ float ComboMultiplier(Unit const* target, uint32 spellId)
 
 uint32 SummonLevel(Unit const* caster, uint32 spellId)
 {
-    if (!sSettings.enabled || !caster || !caster->IsPlayer() || spellId < 60200 || spellId >= 60300)
+    if (!sSettings.enabled || !caster || !caster->IsPlayer())
+        return 0;
+    if ((spellId < 60200 || spellId >= 60300) && (spellId < CLASS_SPELL_FIRST || spellId > CLASS_SPELL_LAST))
         return 0;
     return caster->GetLevel();
 }
@@ -2971,6 +3265,8 @@ void Sync(Player* player)
     char const* role = RoleOf(player);
     Send(player, "WC~me~" + std::to_string(uint32(player->GetSession()->GetSecurity())) + "~" + (role ? role : "")
         + "~" + (role ? CoHostTabs(player->GetSession()) : std::string()));
+    if (ClassRealm())
+        Send(player, "WC~realm~classes");
     SendStaff(player);
     SendCards(player, *cards);
     SendStats(player, *cards);
@@ -3569,6 +3865,11 @@ bool SetSetting(std::string const& key, std::string const& value, std::string& r
     }
     else if (key == "hero")
     {
+        if (ClassRealm())
+        {
+            result = "This is the class realm: characters always have their class here.";
+            return false;
+        }
         sSettings.heroMode = number != 0.0;
         saved = sSettings.heroMode ? "1" : "0";
         result = sSettings.heroMode ? "New characters are Heroes: no classes, just cards." : "New characters pick a class again.";

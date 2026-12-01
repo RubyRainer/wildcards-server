@@ -269,7 +269,15 @@ void WorldSession::HandleCastSpellOpcode(WorldPackets::Spell::CastSpell const& p
 
     // client provided targets
     const_cast<SpellCastTargets&>(packet.targets).PrepareForSpellSystem(_player);
+
+    // The spell the client asked for: its cast result must name it, or the client's cast slot
+    // never clears ("Another action is in progress").
     SpellEntry const* originalSpellInfo = spellInfo;
+
+    // Wild Cards: a two-way class spell cast on an ally becomes its friendly side.
+    if (uint32 swap = WildCards::CastSwap(_player, spellInfo->Id, packet.targets.getUnitTarget()))
+        if (SpellEntry const* swapInfo = sSpellMgr.GetSpellEntry(swap))
+            spellInfo = swapInfo;
 
     // auto-selection buff level base at target level (in spellInfo)
     if (Unit* target = packet.targets.getUnitTarget())

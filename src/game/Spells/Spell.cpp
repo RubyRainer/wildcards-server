@@ -20,6 +20,7 @@
  */
 
 #include "Spell.h"
+#include "WildCards.h"
 #include "Log.h"
 #include "Opcodes.h"
 #include "CharacterDatabaseCache.h"
@@ -7720,8 +7721,11 @@ bool Spell::CheckTarget(Unit* target, SpellEffectIndex eff)
 
 bool Spell::IsNeedSendToClient() const
 {
+    // Wild Cards: the class realm's spells have no stock visual; the client draws their own
+    // effects off the cast packets, triggered or not (an aura's tick, a trap going off).
     return !IsChannelingVisual() && m_caster->IsInWorld() && (m_spellInfo->SpellVisual != 0 || m_channeled ||
-           m_spellInfo->speed > 0.0f || (!m_triggeredByAuraSpell && !m_IsTriggeredSpell));
+           m_spellInfo->speed > 0.0f || (!m_triggeredByAuraSpell && !m_IsTriggeredSpell) ||
+           WildCards::HasOwnLook(m_spellInfo->Id));
 }
 
 bool Spell::IsTriggeredSpellWithRedundentData() const

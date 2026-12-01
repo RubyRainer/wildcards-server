@@ -60,6 +60,15 @@ namespace WildCards
     bool  HeroMode();                                   // no classes: every character is a Hero
     uint8 CreationClass(uint8 requested);               // the class a new character really gets
 
+    // ---- Wild Cards: Classes (the class realm, WildCards.ClassRealm = 1) -----
+    bool  ClassRealm();                                 // classes as normal, with the class's own new spells
+    char const* TrainerTable(bool templates);           // ObjectMgr::LoadTrainers: the class realm adds the class trainers back
+    void  PrepareClassRealm();                          // World start, before the trainers load: put the classes back
+    bool  DummyEffect(Unit* caster, Unit* target, uint32 spellId);      // true: a class spell's dummy effect, handled
+    uint32 CastSwap(Player* caster, uint32 spellId, Unit* target);      // the spell to cast instead (0: as asked)
+    void  OnSummoned(Unit* caster, Creature* summon, uint32 spellId);   // a guardian a spell summoned, before it appears
+    bool  HasOwnLook(uint32 spellId);                    // a class spell: the client draws its effects (cast packets always sent)
+
     // ---- Dungeon scaling (host option) --------------------------------------
     void OnCreatureCreated(Creature* creature);         // end of Creature::SelectLevel
     void OnCreatureCombat(Creature* creature);          // a creature starts a fight

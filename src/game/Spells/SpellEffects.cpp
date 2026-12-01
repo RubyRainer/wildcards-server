@@ -323,6 +323,10 @@ void Spell::EffectDummy(SpellEffectIndex effIdx)
     if (!unitTarget && !gameObjTarget && !itemTarget && !corpseTarget)
         return;
 
+    // Wild Cards: the class realm's spells that move you or pick heal or harm.
+    if (unitTarget && m_casterUnit && WildCards::DummyEffect(m_casterUnit, unitTarget, m_spellInfo->Id))
+        return;
+
     // selection by spell family
     switch (m_spellInfo->SpellFamilyName)
     {
@@ -2896,6 +2900,7 @@ void Spell::EffectSummonGuardian(SpellEffectIndex effIdx)
         spawnCreature->InitializeDefaultName();
         spawnCreature->AIM_Initialize();
         spawnCreature->LoadCreatureAddon();
+        WildCards::OnSummoned(m_casterUnit, spawnCreature, m_spellInfo->Id);   // Wild Cards: a Shadow Twin looks like its caster
 
         map->Add((Creature*)spawnCreature);
         m_casterUnit->AddGuardian(spawnCreature);
