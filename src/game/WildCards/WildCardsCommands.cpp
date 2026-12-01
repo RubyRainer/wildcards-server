@@ -26,8 +26,9 @@
 static char const* const WildCardsHelp =
     "Wild Cards: .wc open | pick <n> | reroll | banish <n> | skip | sync | book | reader | unlearn <card> | revive <name>. "
     "Host: .wc [@Name] info | give <card or spell id> | take <card or spell id> | deal ability|talent|ultimate|team|pack|rarepack|epicpack|stat [n] | stat <id> <percent> | stats | reset "
+    "| heal | speed <0.5-5> | fly on|off | gold <n> | item <id> [count] | gear <2-4> | mount 40|60 "
     "| champion | affix [molten|vampiric|swift|shielded|frenzied|armored] (on your target) "
-    "(acts on @Name, your target, or yourself); .wc gm list|players|log; .wc settings; .wc set <setting> <value> (host only).";
+    "(acts on @Name, your target, or yourself); .wc gm list|players|log|items|npcs; .wc settings; .wc set <setting> <value> (host only).";
 
 bool ChatHandler::HandleWildCardsCommand(char* args)
 {
@@ -165,8 +166,27 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
             WildCards::SendPlayers(player);
         else if (list == "log")
             WildCards::SendGmLog(player);
+        else if (list == "items")
+        {
+            // .wc gm items <slot> <min level> <max level> <quality 2-4>
+            char* slot = ExtractLiteralArg(&args);
+            uint32 low = 1, high = 60, quality = 2;
+            ExtractOptUInt32(&args, low, 1);
+            ExtractOptUInt32(&args, high, 60);
+            ExtractOptUInt32(&args, quality, 2);
+            WildCards::SendItemSearch(player, slot ? slot : "", low, high, quality);
+        }
+        else if (list == "npcs")
+        {
+            // .wc gm npcs <min level> <max level> <rank 0-4>
+            uint32 low = 1, high = 60, rank = 0;
+            ExtractOptUInt32(&args, low, 1);
+            ExtractOptUInt32(&args, high, 60);
+            ExtractOptUInt32(&args, rank, 0);
+            WildCards::SendNpcSearch(player, low, high, rank);
+        }
         else
-            SendSysMessage("Usage: .wc gm list|players|log");
+            SendSysMessage("Usage: .wc gm list|players|log|items|npcs");
         return true;
     }
     if (sub == "settings")
@@ -238,6 +258,55 @@ bool ChatHandler::HandleWildCardsCommand(char* args)
     }
     else if (sub == "reset")
         ok = WildCards::ResetCards(target, result);
+    else if (sub == "heal")
+        ok = WildCards::GmHeal(target, result);
+    else if (sub == "speed")
+    {
+        float rate = 1.0f;
+        if (!ExtractFloat(&args, rate))
+            result = "Usage: .wc [@Name] speed <0.5-5>";
+        else
+            ok = WildCards::GmSpeed(target, rate, result);
+    }
+    else if (sub == "fly")
+    {
+        bool on = true;
+        if (!ExtractOnOff(&args, on))
+            result = "Usage: .wc [@Name] fly on|off";
+        else
+            ok = WildCards::GmFly(target, on, result);
+    }
+    else if (sub == "gold")
+    {
+        uint32 gold = 0;
+        if (!ExtractUInt32(&args, gold))
+            result = "Usage: .wc [@Name] gold <amount>";
+        else
+            ok = WildCards::GmGold(target, gold, result);
+    }
+    else if (sub == "item")
+    {
+        uint32 entry = 0, count = 1;
+        if (!ExtractUint32KeyFromLink(&args, "Hitem", entry))
+            result = "Usage: .wc [@Name] item <item id or link> [count]";
+        else
+        {
+            ExtractOptUInt32(&args, count, 1);
+            ok = WildCards::GmItem(target, entry, count, result);
+        }
+    }
+    else if (sub == "mount")
+    {
+        uint32 level = 40;
+        ExtractOptUInt32(&args, level, 40);
+        ok = WildCards::GmMount(target, level >= 60, result);
+    }
+    else if (sub == "gear")
+    {
+        uint32 quality = 2;
+        ExtractOptUInt32(&args, quality, 2);
+        ok = WildCards::GmGear(target, quality, result);
+    }
     else if (sub == "champion")
         ok = WildCards::SummonChampion(player, result);
     else if (sub == "affix")

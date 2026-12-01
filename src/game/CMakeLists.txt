@@ -241,6 +241,7 @@ set (game_SRCS
     Transports/TransportMgr.cpp
     WildCards/WildCards.cpp
     WildCards/WildCardsCommands.cpp
+    WildCards/WildCardsGm.cpp
     vmap/BIH.cpp
     vmap/DynamicTree.cpp
     vmap/GameObjectModel.cpp

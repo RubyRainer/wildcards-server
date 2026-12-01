@@ -2594,6 +2594,14 @@ static bool IsPackGear(ItemPrototype const& proto)
     return !name.empty();
 }
 
+std::vector<uint32> const& PackGear(uint32 level, uint32 quality)
+{
+    static std::vector<uint32> const none;
+    if (level > 60 || quality > 2)
+        return none;
+    return sPackGear[level][quality];
+}
+
 static void LoadPackGear()
 {
     for (auto& level : sPackGear)
@@ -2961,7 +2969,8 @@ void Sync(Player* player)
         return;
     // Who this player is in this world: the GM menu shows for the host and co-hosts.
     char const* role = RoleOf(player);
-    Send(player, "WC~me~" + std::to_string(uint32(player->GetSession()->GetSecurity())) + "~" + (role ? role : ""));
+    Send(player, "WC~me~" + std::to_string(uint32(player->GetSession()->GetSecurity())) + "~" + (role ? role : "")
+        + "~" + (role ? CoHostTabs(player->GetSession()) : std::string()));
     SendStaff(player);
     SendCards(player, *cards);
     SendStats(player, *cards);

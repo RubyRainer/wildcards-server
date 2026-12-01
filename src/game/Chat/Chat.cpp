@@ -1908,6 +1908,17 @@ void ChatHandler::ExecuteCommand(char const* text)
             }
             SetSentErrorMessage(false);
 
+            // Wild Cards: a co-host uses only the GM Menu tabs the host gave them.
+            if (m_session && (command->SecurityLevel > SEC_PLAYER || command->Handler == &ChatHandler::HandleWildCardsCommand))
+            {
+                std::string refusal;
+                if (!WildCards::CoHostMayUse(m_session, realCommandFull, refusal))
+                {
+                    SendSysMessage(("WC~err~" + refusal).c_str());
+                    return;
+                }
+            }
+
             // Always log GM commands, regardless of success
             if (command->SecurityLevel > SEC_PLAYER)
             {

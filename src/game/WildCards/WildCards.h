@@ -21,8 +21,10 @@
 
 #include "Common.h"
 #include <string>
+#include <vector>
 
 class Player;
+class WorldSession;
 class Unit;
 class Creature;
 class GameObject;
@@ -113,6 +115,20 @@ namespace WildCards
     void SendPlayers(Player* player);                   // online players, for the GM menu's pickers
     bool SetSetting(std::string const& key, std::string const& value, std::string& result);  // host's world settings
     void SendSettings(Player* player);
+
+    // ---- The GM Menu's buttons (WildCardsGm.cpp) ----------------------------
+    std::vector<uint32> const& PackGear(uint32 level, uint32 quality);   // gear by required level, quality 0 green..2 epic
+    bool GmHeal(Player* target, std::string& result);
+    bool GmSpeed(Player* target, float rate, std::string& result);
+    bool GmFly(Player* target, bool on, std::string& result);
+    bool GmGold(Player* target, uint32 gold, std::string& result);
+    bool GmItem(Player* target, uint32 entry, uint32 count, std::string& result);
+    bool GmGear(Player* target, uint32 quality, std::string& result);
+    bool GmMount(Player* target, bool epic, std::string& result);
+    void SendItemSearch(Player* gm, std::string const& slot, uint32 minLevel, uint32 maxLevel, uint32 quality);
+    void SendNpcSearch(Player* gm, uint32 minLevel, uint32 maxLevel, uint32 rank);
+    std::string CoHostTabs(WorldSession const* session);                 // "*" or a comma list of GM Menu tabs
+    bool CoHostMayUse(WorldSession const* session, std::string const& command, std::string& refusal);
 }
 
 #endif
