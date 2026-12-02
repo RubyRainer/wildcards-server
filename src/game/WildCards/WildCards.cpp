@@ -13,6 +13,8 @@
  *   WC~pw~<mana>~<maxMana>~<rage>~<maxRage>~<energy>~<maxEnergy>     (rage is x10)
  *   WC~picked~<text>            toast after a pick
  *   WC~learn~<spellId>~<name>   a card taught a brand-new active spell: the addon puts it on the bar
+ *   WC~rankup~<oldSpellId,...>~<newSpellId>~<rank>~<name>
+ *                               a card ranked a spell up: the addon puts the new rank where the old ones are on the bars
  *   WC~err~<text>
  * Addon -> server: `.wc sync|open|pick <n>|reroll|banish <n>|skip`.
  */
@@ -1273,12 +1275,30 @@ static void FinishPick(Player* player, PlayerCards& cards, uint8 kind)
 static void LearnAbility(Player* player, PlayerCards& cards, uint32 cardId, uint32 spellId)
 {
     // A talent's new rank replaces the one before it.
-    if (std::vector<uint32> const* ranks = TalentRanks(cardId))
-        for (uint32 rank : *ranks)
+    std::vector<uint32> const* talentRanks = TalentRanks(cardId);
+    if (talentRanks)
+        for (uint32 rank : *talentRanks)
             if (rank != spellId && player->HasSpell(rank))
                 player->RemoveSpell(rank, false, false);
+    // An ability's new rank joins the ones before it in the spellbook, but the
+    // game only moves a new rank onto the action bars for the few spells its
+    // own data chains that way: the addon puts it where the old rank was.
+    std::string oldRanks;
+    if (AbilityTemplate const* ability = talentRanks ? nullptr : FindAbility(cardId))
+    {
+        uint32 guard = 0;
+        for (uint32 rank = ability->firstSpell; rank && rank != spellId && guard < 32; rank = NextRank(rank), ++guard)
+            if (player->HasSpell(rank))
+                oldRanks += (oldRanks.empty() ? "" : ",") + std::to_string(rank);
+    }
     if (!player->HasSpell(spellId))
+    {
         player->LearnSpell(spellId, false);
+        SpellEntry const* spell = Spell(spellId);
+        if (!oldRanks.empty() && spell && !spell->IsPassiveSpell() && player->IsInWorld())
+            Send(player, "WC~rankup~" + oldRanks + "~" + std::to_string(spellId) + "~"
+                + std::to_string(CardRankOf(cardId, spellId)) + "~" + Clean(spell->SpellName[0]));
+    }
     OwnedAbility& owned = cards.abilities[cardId];
     owned.spellId = spellId;
     owned.picks = std::min<uint32>(owned.picks + 1, 255);
